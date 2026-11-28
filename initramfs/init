@@ -1,0 +1,114 @@
+#!/bin/sh
+# Minimal Dualboot MicroSD + USB-RNDIS Rescue /init for Redmi Note 14 4G (tanzanite, Slot B)
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || mount -t tmpfs tmpfs /dev
+mkdir -p /dev/pts /dev/shm /run /newroot /sys/kernel/config
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+mount -t configfs configfs /sys/kernel/config 2>/dev/null || true
+
+log() {
+    echo "[tanzanite-init] $*" > /dev/kmsg 2>/dev/null || true
+    echo "[tanzanite-init] $*" > /dev/tty0 2>/dev/null || true
+    echo "[tanzanite-init] $*"
+}
+
+log "Booting $(uname -a)"
+
+# Load early-boot kernel modules from /lib/modules if present
+KVER="$(uname -r)"
+if [ -d "/lib/modules/${KVER}" ]; then
+    log "Loading early modules from /lib/modules/${KVER}..."
+    if [ -f "/lib/modules/${KVER}/modules.load.early" ]; then
+        while IFS= read -r mod; do
+            [ -z "$mod" ] && continue
+            case "$mod" in \#*) continue ;; esac
+            modprobe "$mod" 2>/dev/null || insmod "/lib/modules/${KVER}/${mod}" 2>/dev/null || true
+        done < "/lib/modules/${KVER}/modules.load.early"
+    fi
+    # Fallback scan for critical platform/mmc/usb/display modules
+    for pat in "*clk*mt6789*" "*pinctrl*mt6789*" "*mtk-pm*" "*mt6358*" "*mt6366*" "*mt6359*" "*spmi*" "*mmc*" "*phy*tphy*" "*mtu3*" "*musb*" "*mediatek*drm*" "*panel*o7*" "*ft3519*"; do
+        for ko in $(find "/lib/modules/${KVER}" -name "${pat}.ko" 2>/dev/null); do
+            insmod "$ko" 2>/dev/null || true
+        done
+    done
+fi
+
+# Wait briefly for MicroSD / block devices to settle
+log "Waiting for MicroSD (/dev/mmcblk0p2)..."
+ROOT_DEV=""
+for i in 1 2 3 4 5 6 7 8 9 10; do
+    if [ -b /dev/mmcblk0p2 ]; then
+        ROOT_DEV="/dev/mmcblk0p2"
+        break
+    fi
+    if [ -b /dev/mmcblk1p2 ]; then
+        ROOT_DEV="/dev/mmcblk1p2"
+        break
+    fi
+    sleep 0.5
+done
+
+# Try mounting Linux rootfs on MicroSD partition 2
+if [ -n "$ROOT_DEV" ]; then
+    log "Found MicroSD root candidate: ${ROOT_DEV}"
+    if mount -t ext4 -o rw,noatime "$ROOT_DEV" /newroot 2>/dev/null; then
+        for init_bin in /sbin/init /lib/systemd/systemd /usr/sbin/init /bin/sh; do
+            if [ -x "/newroot${init_bin}" ]; then
+                log "Switching root to ${ROOT_DEV} (${init_bin})!"
+                mount --move /dev /newroot/dev 2>/dev/null || true
+                mount --move /proc /newroot/proc 2>/dev/null || true
+                mount --move /sys /newroot/sys 2>/dev/null || true
+                exec switch_root /newroot "$init_bin"
+            fi
+        done
+        log "Mounted ${ROOT_DEV} but no /sbin/init found -> entering rescue shell."
+        umount /newroot 2>/dev/null || true
+    else
+        log "Could not mount ${ROOT_DEV} as ext4 -> entering rescue shell."
+    fi
+else
+    log "No MicroSD ext4 rootfs (/dev/mmcblk0p2) detected -> entering USB RNDIS rescue shell!"
+fi
+
+# Setup USB RNDIS network gadget (10.15.19.82) for instant PC debug / SSH / telnet
+setup_usb_rndis() {
+    G=/sys/kernel/config/usb_gadget/g1
+    mkdir -p "$G" 2>/dev/null || return 1
+    echo 0x18d1 > "$G/idVendor"
+    echo 0xd001 > "$G/idProduct"
+    mkdir -p "$G/strings/0x409"
+    echo "tanzanite-linux" > "$G/strings/0x409/serialnumber"
+    echo "Redmi" > "$G/strings/0x409/manufacturer"
+    echo "Tanzanite Linux 6.12" > "$G/strings/0x409/product"
+    mkdir -p "$G/configs/c.1/strings/0x409"
+    echo "RNDIS" > "$G/configs/c.1/strings/0x409/configuration"
+    mkdir -p "$G/functions/rndis.usb0"
+    ln -sf "$G/functions/rndis.usb0" "$G/configs/c.1/"
+    UDC=$(ls /sys/class/udc 2>/dev/null | head -n 1)
+    if [ -n "$UDC" ]; then
+        echo "$UDC" > "$G/UDC"
+        sleep 1
+        ip link set usb0 up 2>/dev/null || ifconfig usb0 up 2>/dev/null || true
+        ip addr add 10.15.19.82/24 dev usb0 2>/dev/null || ifconfig usb0 10.15.19.82 netmask 255.255.255.0 up 2>/dev/null || true
+        log "USB RNDIS active on UDC=${UDC}, IP=10.15.19.82 (telnet 10.15.19.82)"
+        telnetd -b 10.15.19.82 -l /bin/sh 2>/dev/null &
+    else
+        log "No UDC found in /sys/class/udc"
+    fi
+}
+
+setup_usb_rndis
+
+log "=== Block devices ==="
+ls -la /dev/mmcblk* /dev/sd* 2>/dev/null | while read -r l; do log "$l"; done
+log "=== DRM / FB / Input ==="
+ls -la /dev/dri* /dev/fb* /dev/input/* 2>/dev/null | while read -r l; do log "$l"; done
+log "Rescue shell ready. Plug USB -> host IP 10.15.19.1/24 -> telnet 10.15.19.82"
+
+while true; do
+    /bin/sh
+    sleep 1
+done

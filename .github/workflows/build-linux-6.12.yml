@@ -1,0 +1,292 @@
+name: Build Tanzanite Linux 6.12.30 Dualboot Kernel (Slot B)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_ext_modules:
+        description: "Also attempt external MTK_kernel_modules (GPU/WiFi/BT)"
+        required: false
+        default: "true"
+        type: choice
+        options: ["true", "false"]
+  push:
+    branches: ["main"]
+
+jobs:
+  build-kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout builder repo
+        uses: actions/checkout@v4
+
+      - name: Free disk space on runner
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex cpio lz4 gzip xz-utils zstd kmod \
+            libssl-dev libelf-dev libncurses-dev dwarves \
+            device-tree-compiler python3 curl ca-certificates git \
+            clang lld llvm gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+          clang --version
+          dtc --version
+          fdtoverlay --help || true
+
+      - name: Shallow clone MiCode tanzanite-w-oss repositories
+        run: |
+          mkdir -p src/vendor/mediatek
+          git clone --depth=1 -b tanzanite-w-oss https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git src/kernel-6.12
+          git clone --depth=1 -b tanzanite-w-oss https://github.com/MiCode/MTK_kernel_device_modules.git src/kernel_device_modules-6.12
+          git clone --depth=1 -b tanzanite-w-oss https://github.com/MiCode/MTK_kernel_modules.git src/vendor/mediatek/kernel_modules
+          du -sh src/*
+
+      - name: Patch Kconfig/Kbuild quirks in MiCode sources
+        run: |
+          set -e
+          # 1. Fix missing closing quote in MiCode Kconfig.ext (kswapd_aff/Kconfig)
+          sed -i 's|drivers/misc/mediatek/kswapd_aff/Kconfig$|drivers/misc/mediatek/kswapd_aff/Kconfig"|g' \
+            src/kernel_device_modules-6.12/Kconfig.ext
+
+          # 2. Ensure Kbuild builds key MT6789/tanzanite directories present in Makefile.ext
+          python3 - <<'PY'
+          p = "src/kernel_device_modules-6.12/Kbuild"
+          txt = open(p).read()
+          # Relax -Werror for Ubuntu clang compatibility
+          txt = txt.replace("-Werror", "-Wno-error")
+          extra_dirs = [
+              "drivers/pinctrl/mediatek/",
+              "drivers/phy/mediatek/",
+              "drivers/usb/mtu3/",
+              "drivers/spi/",
+              "drivers/iommu/",
+              "drivers/reset/",
+              "drivers/clocksource/",
+              "drivers/cpufreq/",
+              "drivers/watchdog/",
+              "drivers/dma-buf/heaps/",
+              "drivers/input/keyboard/",
+              "drivers/power/supply/hq_chg/",
+              "drivers/misc/hqsysfs/",
+          ]
+          ins = ""
+          for d in extra_dirs:
+              if f"obj-y += {d}" not in txt:
+                  ins += f"obj-y += {d}\n"
+          txt = txt.replace("\nendif", f"\n{ins}\nendif")
+          open(p, "w").write(txt)
+          print("Updated Kbuild successfully")
+          PY
+
+          # Also relax -Werror in kernel_device_modules subdirectories where newer clang triggers warnings
+          find src/kernel_device_modules-6.12 -name "Makefile" -o -name "Kbuild" | xargs -r sed -i 's/-Werror/-Wno-error/g'
+
+      - name: Configure Linux 6.12.30 (GKI + MGK + Tanzanite Linux/Halium fragment)
+        run: |
+          set -e
+          mkdir -p out
+          cd src/kernel-6.12
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export LLVM=1
+          export LLVM_IAS=1
+          export KCONFIG_EXT_PREFIX=../kernel_device_modules-6.12/
+          export DEVICE_MODULES_REL_DIR=../kernel_device_modules-6.12
+
+          # Merge gki_defconfig + mgk_64_k612_defconfig + tanzanite_linux_halium.fragment
+          ./scripts/kconfig/merge_config.sh -m -O ../../out \
+            arch/arm64/configs/gki_defconfig \
+            ../kernel_device_modules-6.12/arch/arm64/configs/mgk_64_k612_defconfig \
+            ../../configs/tanzanite_linux_halium.fragment
+
+          make O=../../out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            KCONFIG_EXT_PREFIX=../kernel_device_modules-6.12/ \
+            DEVICE_MODULES_REL_DIR=../kernel_device_modules-6.12 \
+            olddefconfig
+
+          echo "=== Key configured options ==="
+          grep -E "^CONFIG_(LOCALVERSION|DRM_PANEL_O7|TOUCHSCREEN_FT3519T|DEVICE_MODULES_MMC_MTK|PINCTRL_MT6789|COMMON_CLK_MT6789|DEVICE_MODULES_DRM_MEDIATEK|USB_CONFIGFS_RNDIS|VT=|FRAMEBUFFER_CONSOLE|PSTORE_RAM|SYSVIPC|DEVTMPFS)=" ../../out/.config || true
+
+      - name: Build core kernel (Image.gz + vmlinux + built-in modules)
+        run: |
+          set -e
+          cd src/kernel-6.12
+          make -j$(nproc) O=../../out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            KCONFIG_EXT_PREFIX=../kernel_device_modules-6.12/ \
+            DEVICE_MODULES_REL_DIR=../kernel_device_modules-6.12 \
+            KCFLAGS="-Wno-error" \
+            Image.gz modules
+          ls -lh ../../out/arch/arm64/boot/Image.gz
+
+      - name: Build MTK_kernel_device_modules (MT6789 / tanzanite drivers)
+        run: |
+          set -e
+          KSRC=$(realpath src/kernel-6.12)
+          KOUT=$(realpath out)
+          DMOD=$(realpath src/kernel_device_modules-6.12)
+
+          # Build out-of-tree MTK device modules (-k keeps building other drivers if a non-MT6789 driver fails)
+          set +e
+          make -j$(nproc) -k -C "$KSRC" O="$KOUT" M="$DMOD" \
+            ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            KCONFIG_EXT_PREFIX=../kernel_device_modules-6.12/ \
+            DEVICE_MODULES_REL_DIR=../kernel_device_modules-6.12 \
+            DEVICE_MODULES_PATH="$DMOD" \
+            DEVCIE_MODULES_INCLUDE="-I$DMOD/include -I$DMOD/include/uapi" \
+            KCFLAGS="-Wno-error -I$DMOD/include -I$DMOD/include/uapi" \
+            modules 2>&1 | tee "$KOUT/device_modules_build.log"
+          MOD_RC=${PIPESTATUS[0]}
+          set -e
+
+          echo "device_modules build exit code: $MOD_RC"
+          echo "=== Total .ko built in kernel_device_modules-6.12 ==="
+          find "$DMOD" -name "*.ko" | sort | tee "$KOUT/built_device_modules.txt"
+          KO_CNT=$(wc -l < "$KOUT/built_device_modules.txt")
+          echo "Built $KO_CNT MTK device modules!"
+          test "$KO_CNT" -gt 10
+
+      - name: Compile mt6789.dtb + tanzanite.dtbo and merge via fdtoverlay
+        run: |
+          set -e
+          KSRC=$(realpath src/kernel-6.12)
+          KOUT=$(realpath out)
+          DMOD=$(realpath src/kernel_device_modules-6.12)
+          mkdir -p "$KOUT/dtbs"
+
+          INC_FLAGS="-I$DMOD/include -I$DMOD/arch/arm64/boot/dts -I$DMOD/arch/arm64/boot/dts/mediatek -I$KSRC/include -I$KSRC/arch/arm64/boot/dts -I$KSRC/arch/arm64/boot/dts/mediatek"
+
+          # Preprocess & compile base mt6789.dts
+          clang -E -nostdinc -undef -D__DTS__ -x assembler-with-cpp $INC_FLAGS \
+            -o "$KOUT/dtbs/mt6789.dts.pp" \
+            "$DMOD/arch/arm64/boot/dts/mediatek/mt6789.dts"
+          dtc -@ -I dts -O dtb -Wno-unit_address_vs_reg -Wno-simple_bus_reg -Wno-avoid_unnecessary_addr_size -Wno-alias_paths -Wno-graph_child_address -Wno-graph_port -Wno-unique_unit_address \
+            -o "$KOUT/dtbs/mt6789.dtb" "$KOUT/dtbs/mt6789.dts.pp"
+
+          # Preprocess & compile overlay tanzanite.dts
+          clang -E -nostdinc -undef -D__DTS__ -x assembler-with-cpp $INC_FLAGS \
+            -o "$KOUT/dtbs/tanzanite.dts.pp" \
+            "$DMOD/arch/arm64/boot/dts/mediatek/tanzanite.dts"
+          dtc -@ -I dts -O dtb -Wno-unit_address_vs_reg -Wno-simple_bus_reg -Wno-avoid_unnecessary_addr_size -Wno-alias_paths -Wno-graph_child_address -Wno-graph_port -Wno-unique_unit_address \
+            -o "$KOUT/dtbs/tanzanite.dtbo" "$KOUT/dtbs/tanzanite.dts.pp"
+
+          # Merge mt6789.dtb + tanzanite.dtbo into single DTB for vendor_boot_b!
+          fdtoverlay -i "$KOUT/dtbs/mt6789.dtb" -o "$KOUT/dtbs/tanzanite-merged.dtb" "$KOUT/dtbs/tanzanite.dtbo"
+          ls -lh "$KOUT/dtbs/"*.dtb*
+
+      - name: Stage modules & build BusyBox ARM64 Linux initramfs
+        run: |
+          set -e
+          KSRC=$(realpath src/kernel-6.12)
+          KOUT=$(realpath out)
+          DMOD=$(realpath src/kernel_device_modules-6.12)
+          KVER=$(cat "$KOUT/include/config/kernel.release")
+          echo "Kernel release: $KVER"
+
+          # Install core modules
+          mkdir -p "$KOUT/mod_stage"
+          make -C "$KSRC" O="$KOUT" ARCH=arm64 INSTALL_MOD_PATH="$KOUT/mod_stage" INSTALL_MOD_STRIP=1 modules_install
+
+          # Copy MTK device modules into extra/
+          mkdir -p "$KOUT/mod_stage/lib/modules/$KVER/extra"
+          find "$DMOD" -name "*.ko" -exec cp -f {} "$KOUT/mod_stage/lib/modules/$KVER/extra/" \;
+          llvm-strip --strip-debug "$KOUT/mod_stage/lib/modules/$KVER/extra/"*.ko 2>/dev/null || true
+          depmod -b "$KOUT/mod_stage" "$KVER" || true
+
+          # Archive full modules tarball for MicroSD /lib/modules
+          tar -czf "$KOUT/modules-${KVER}.tar.gz" -C "$KOUT/mod_stage" lib/modules
+
+          # Fetch static ARM64 busybox from Ubuntu noble arm64 archive
+          mkdir -p "$KOUT/bb_tmp" "$KOUT/initramfs_root"/{bin,sbin,etc,proc,sys,dev,run,newroot,usr/bin,usr/sbin,lib/modules}
+          BB_PKG=$(curl -s http://ports.ubuntu.com/ubuntu-ports/dists/noble/universe/binary-arm64/Packages.gz | zcat | awk '/^Package: busybox-static$/{f=1} f && /^Filename:/{print $2; exit}')
+          echo "Downloading busybox-static arm64: $BB_PKG"
+          curl -fSL "http://ports.ubuntu.com/ubuntu-ports/${BB_PKG}" -o "$KOUT/bb_tmp/busybox.deb"
+          dpkg-deb -x "$KOUT/bb_tmp/busybox.deb" "$KOUT/bb_tmp/ext"
+          cp "$KOUT/bb_tmp/ext/bin/busybox" "$KOUT/initramfs_root/bin/busybox"
+          chmod 0755 "$KOUT/initramfs_root/bin/busybox"
+          file "$KOUT/initramfs_root/bin/busybox"
+
+          # Create essential applet symlinks (we're on x86_64 host so create statically)
+          for app in sh ash mount umount mkdir mknod mdev ls cat echo sleep switch_root modprobe insmod rmmod lsmod depmod find grep sed awk head tail cut ip ifconfig route telnetd dmesg uname ps kill ln cp mv rm chmod chown sync reboot poweroff; do
+            ln -sf busybox "$KOUT/initramfs_root/bin/$app"
+          done
+          ln -sf ../bin/busybox "$KOUT/initramfs_root/sbin/switch_root"
+          ln -sf ../bin/busybox "$KOUT/initramfs_root/sbin/modprobe"
+          ln -sf ../bin/busybox "$KOUT/initramfs_root/sbin/insmod"
+          ln -sf ../bin/busybox "$KOUT/initramfs_root/sbin/ip"
+          ln -sf ../bin/busybox "$KOUT/initramfs_root/sbin/ifconfig"
+          ln -sf ../bin/busybox "$KOUT/initramfs_root/usr/sbin/telnetd"
+
+          cp initramfs/init "$KOUT/initramfs_root/init"
+          chmod 0755 "$KOUT/initramfs_root/init"
+
+          # Pack generic Linux initramfs for boot_b.img
+          (cd "$KOUT/initramfs_root" && find . -print0 | cpio --null -ov --format=newc | gzip -9 > "$KOUT/initramfs.cpio.gz")
+
+          # Pack early-boot MT6789/tanzanite modules ramdisk for vendor_boot_b.img (filter out other SoCs/panels to stay well under 64 MiB)
+          mkdir -p "$KOUT/vendor_ramdisk_root/lib/modules/$KVER/extra"
+          for ko in "$KOUT/mod_stage/lib/modules/$KVER/extra/"*.ko; do
+            [ -f "$ko" ] || continue
+            bn=$(basename "$ko")
+            if echo "$bn" | grep -qE "mt6761|mt6765|mt6768|mt6781|mt6833|mt6835|mt6853|mt6855|mt6858|mt6873|mt6877|mt6878|mt6879|mt6885|mt6886|mt6893|mt6895|mt6897|mt6899|mt6983|mt6985|mt6989|mt6991|mt6993|mt8188|mt8195|panel-alpha|panel-tianma|panel-truly|panel-novatek|panel-boe|panel-nt3|panel-hx|panel-samsung|panel-rm692|panel-ili|panel-vtdr|panel-td4320|panel-k6895|panel-l12a|panel-o6"; then
+              continue
+            fi
+            cp -f "$ko" "$KOUT/vendor_ramdisk_root/lib/modules/$KVER/extra/"
+          done
+          depmod -b "$KOUT/vendor_ramdisk_root" "$KVER" || true
+          (cd "$KOUT/vendor_ramdisk_root" && find . -print0 | cpio --null -ov --format=newc | lz4 -l -12 --favor-decSpeed > "$KOUT/vendor_ramdisk.cpio.lz4")
+
+          ls -lh "$KOUT/initramfs.cpio.gz" "$KOUT/vendor_ramdisk.cpio.lz4"
+
+      - name: Pack boot_b.img and vendor_boot_b.img (exact tanzanite Header v4)
+        run: |
+          set -e
+          KOUT=$(realpath out)
+          mkdir -p "$KOUT/dist"
+
+          # Download AOSP mkbootimg.py (supports Header v4 + vendor_boot v4)
+          curl -fSL https://android.googlesource.com/platform/system/tools/mkbootimg/+/refs/heads/main/mkbootimg.py?format=TEXT | base64 -d > "$KOUT/mkbootimg.py"
+          curl -fSL https://android.googlesource.com/platform/system/tools/mkbootimg/+/refs/heads/main/gki/generate_gki_certificate.py?format=TEXT | base64 -d > "$KOUT/generate_gki_certificate.py" || true
+          chmod +x "$KOUT/mkbootimg.py"
+
+          # boot_b.img (v4, matching tanzanite boot_a: os=16.0.0 patch=2026-02)
+          python3 "$KOUT/mkbootimg.py" \
+            --header_version 4 \
+            --kernel "$KOUT/arch/arm64/boot/Image.gz" \
+            --ramdisk "$KOUT/initramfs.cpio.gz" \
+            --os_version 16.0.0 \
+            --os_patch_level 2026-02 \
+            -o "$KOUT/dist/boot_b.img"
+
+          # vendor_boot_b.img (v4, exact tanzanite vendor_boot_a addresses!)
+          # kaddr=0x40000000, raddr=0x66f00000, tags=0x47c80000, dtb=0x47c80000, page=4096
+          python3 "$KOUT/mkbootimg.py" \
+            --header_version 4 \
+            --pagesize 4096 \
+            --base 0x40000000 \
+            --kernel_offset 0x00000000 \
+            --ramdisk_offset 0x26f00000 \
+            --tags_offset 0x07c80000 \
+            --dtb_offset 0x07c80000 \
+            --dtb "$KOUT/dtbs/tanzanite-merged.dtb" \
+            --vendor_cmdline "bootopt=64S3,32N2,64N2 console=tty0 loglevel=8 earlycon=uart8250,mmio32,0x11002000" \
+            --vendor_ramdisk "$KOUT/vendor_ramdisk.cpio.lz4" \
+            --vendor_boot "$KOUT/dist/vendor_boot_b.img"
+
+          cp "$KOUT/arch/arm64/boot/Image.gz" "$KOUT/dist/"
+          cp "$KOUT/dtbs/tanzanite-merged.dtb" "$KOUT/dtbs/mt6789.dtb" "$KOUT/dtbs/tanzanite.dtbo" "$KOUT/dist/"
+          cp "$KOUT"/modules-*.tar.gz "$KOUT/dist/"
+          cp "$KOUT/built_device_modules.txt" "$KOUT/device_modules_build.log" "$KOUT/dist/"
+          ls -lh "$KOUT/dist/"
+
+      - name: Upload built artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tanzanite-linux-6.12.30-slotb
+          path: out/dist/
+          retention-days: 14
