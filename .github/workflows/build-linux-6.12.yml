@@ -115,9 +115,11 @@ jobs:
           open(drv_path, "w", encoding="utf-8").write(drv)
           print("[patch] Added mediatek,mt6789-mali to panfrost_drv.c")
 
-          # 4b. Defer bus_clock clk_prepare_enable() until AFTER regulators & pm_domains are powered ON in panfrost_device.c
+          # 4b. MT6789 Helio G200 boost (1.1 GHz @ 0.90V safe power sequencing) + defer bus_clock until after pm_domains
           dev_path = "src/kernel-6.12/drivers/gpu/drm/panfrost/panfrost_device.c"
           dev = open(dev_path, "r", encoding="utf-8").read()
+          if "#include <linux/of.h>" not in dev:
+              dev = dev.replace("#include <linux/clk.h>", "#include <linux/clk.h>\n#include <linux/of.h>", 1)
           old_bus = '''\tif (pfdev->bus_clock) {
           \t\trate = clk_get_rate(pfdev->bus_clock);
           \t\tdev_info(pfdev->dev, "bus_clock rate = %lu\\n", rate);
@@ -133,12 +135,43 @@ jobs:
           assert old_bus in dev, "panfrost_device.c bus_clock anchor not found!"
           dev = dev.replace(old_bus, new_bus, 1)
 
+          old_reg = '''\tret = regulator_bulk_enable(pfdev->comp->num_supplies,
+          \t\t\t\t    pfdev->regulators);'''
+          new_reg = '''\tif (of_device_is_compatible(pfdev->dev->of_node, "mediatek,mt6789-mali") &&
+          \t    pfdev->comp->num_supplies == 2) {
+          \t\t/* Raise Vsram_gpu FIRST, then Vgpu to 0.90V (MT6789 spec: 0 <= Vsram-Vgpu <= 200mV) */
+          \t\tif (regulator_set_voltage(pfdev->regulators[1].consumer, 900000, 950000))
+          \t\t\tdev_warn(pfdev->dev, "MT6789: failed to set vsram_gpu=900mV\\n");
+          \t\tif (regulator_set_voltage(pfdev->regulators[0].consumer, 900000, 950000))
+          \t\t\tdev_warn(pfdev->dev, "MT6789: failed to set vgpu=900mV\\n");
+          \t}
+
+          \tret = regulator_bulk_enable(pfdev->comp->num_supplies,
+          \t\t\t\t    pfdev->regulators);'''
+          assert old_reg in dev, "panfrost_device.c regulator_bulk_enable anchor not found!"
+          dev = dev.replace(old_reg, new_reg, 1)
+
           old_pm = '''\terr = panfrost_pm_domain_init(pfdev);
           \tif (err)
           \t\tgoto out_reset;
 
           \tpfdev->iomem = devm_platform_ioremap_resource(pfdev->pdev, 0);'''
-          new_pm = '''\terr = panfrost_pm_domain_init(pfdev);
+          new_pm = '''\tif (of_device_is_compatible(pfdev->dev->of_node, "mediatek,mt6789-mali")) {
+          \t\tstruct clk *pll = devm_clk_get_optional(pfdev->dev, "pll");
+          \t\tif (!IS_ERR_OR_NULL(pll)) {
+          \t\t\tint pll_err;
+          \t\t\t/* Voltage is already 0.90V and MFG2/MFG3/BG3D are still OFF -> glitch-free 1.1 GHz lock */
+          \t\t\tclk_disable_unprepare(pfdev->clock);
+          \t\t\tpll_err = clk_set_rate(pll, 1100000000UL);
+          \t\t\terr = clk_prepare_enable(pfdev->clock);
+          \t\t\tif (err)
+          \t\t\t\tgoto out_reset;
+          \t\t\tdev_info(pfdev->dev, "MT6789 G200 boost: Vgpu=900mV Vsram=900mV MFGPLL=%lu Hz core=%lu Hz (ret=%d)\\n",
+          \t\t\t\t clk_get_rate(pll), clk_get_rate(pfdev->clock), pll_err);
+          \t\t}
+          \t}
+
+          \terr = panfrost_pm_domain_init(pfdev);
           \tif (err)
           \t\tgoto out_reset;
 
@@ -152,7 +185,7 @@ jobs:
           assert old_pm in dev, "panfrost_device.c pm_domain anchor not found!"
           dev = dev.replace(old_pm, new_pm, 1)
           open(dev_path, "w", encoding="utf-8").write(dev)
-          print("[patch] Deferred bus_clock enable until after pm_domains in panfrost_device.c")
+          print("[patch] Added MT6789 1.1GHz@0.90V G200 boost + deferred bus_clock in panfrost_device.c")
 
           # 5. Guard fuel_gauge_set_fake_soh in hq_fg_class.c under CONFIG_HUAQIN_SOH2_SUPPORT
           fg_path = "src/kernel_device_modules-6.12/drivers/power/supply/hq_chg/charger_class/hq_fg_class.c"
@@ -340,12 +373,13 @@ jobs:
           open(panel_path, "w", encoding="utf-8").write(panel)
           print("[patch] Disabled panel esd_check_enable (stops 2s blanking on Plymouth/TTY/Weston)")
 
-          # 8. Export get_smem_phy_start_addr() fallback in ccci_util_dummy.c (modem off in Linux)
-          #    so BOTH Audio (snd-soc-mtk-common / mt6789-mt6366) AND WiFi/BT (wmt_drv) load cleanly!
-          ccci_dummy_path = "src/kernel_device_modules-6.12/drivers/misc/mediatek/ccci_util/ccci_util_dummy.c"
-          cdum = open(ccci_dummy_path, "r", encoding="utf-8").read()
-          if "get_smem_phy_start_addr" not in cdum:
-              cdum = '#include "mtk_ccci_common.h"\n' + cdum + """
+          # 8. Export get_smem_phy_start_addr() fallback in ccci_util_lib_main.c (which already includes
+          #    ccci_util_lib_main.h -> mt-plat/mtk_ccci_common.h, avoiding ccci_util_dummy.c prototype clash
+          #    and producing exact CONFIG_MODVERSIONS CRC!) -> unblocks BOTH Audio & WiFi/BT!
+          ccci_main_path = "src/kernel_device_modules-6.12/drivers/misc/mediatek/ccci_util/ccci_util_lib_main.c"
+          cmain = open(ccci_main_path, "r", encoding="utf-8").read()
+          if "get_smem_phy_start_addr" not in cmain:
+              cmain = cmain + """
 
           phys_addr_t __weak get_smem_phy_start_addr(int id, enum SMEM_USER_ID user_id, int *size_o)
           {
@@ -355,8 +389,8 @@ jobs:
           }
           EXPORT_SYMBOL(get_smem_phy_start_addr);
           """
-              open(ccci_dummy_path, "w", encoding="utf-8").write(cdum)
-              print("[patch] Exported weak get_smem_phy_start_addr() fallback in ccci_util_dummy.c")
+              open(ccci_main_path, "w", encoding="utf-8").write(cmain)
+              print("[patch] Exported weak get_smem_phy_start_addr() fallback in ccci_util_lib_main.c")
           PY
 
       - name: Configure Linux 6.12.30 (GKI + MGK + Tanzanite Linux/Halium fragment)
@@ -497,8 +531,8 @@ jobs:
                   <0 397 4 0>,
                   <0 396 4 0>;
               interrupt-names = "job", "mmu", "gpu";
-              clocks = <&topckgen_clk 10>, <&mfg_top_config_clk 0>;
-              clock-names = "core", "bus";
+              clocks = <&topckgen_clk 10>, <&mfg_top_config_clk 0>, <&apmixedsys_clk 9>;
+              clock-names = "core", "bus", "pll";
               assigned-clocks = <&topckgen_clk 10>, <&apmixedsys_clk 9>;
               assigned-clock-parents = <&topckgen_clk 74>;
               assigned-clock-rates = <0>, <850000000>;
@@ -568,7 +602,8 @@ jobs:
             "$KOUT/mod_stage/lib/modules/$KVER/extra/conninfra.ko" \
             "$KOUT/mod_stage/lib/modules/$KVER/extra/bt_drv_6858.ko" \
             "$KOUT/mod_stage/lib/modules/$KVER/extra/bt_drv_6895.ko" \
-            "$KOUT/mod_stage/lib/modules/$KVER/extra/ufs-mediatek-mod.ko"
+            "$KOUT/mod_stage/lib/modules/$KVER/extra/ufs-mediatek-mod.ko" \
+            "$KOUT/mod_stage/lib/modules/$KVER/extra/ffa_v11.ko"
           llvm-strip --strip-debug "$KOUT/mod_stage/lib/modules/$KVER/extra/"*.ko 2>/dev/null || true
           depmod -b "$KOUT/mod_stage" "$KVER" || true
 

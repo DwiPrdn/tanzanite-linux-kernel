@@ -301,7 +301,7 @@ class BazelCollector:
             "kernel_version": "6.12",
             "KERNEL_VERSION": "kernel-6.12",
             "KERNEL_BUILD_VARIANT": "user",
-            "DEFCONFIG_OVERLAYS": "",
+            "DEFCONFIG_OVERLAYS": "wifionly.config",
             "glob": glob_fn,
             "select": select_fn,
             "native": _Native(),
@@ -656,7 +656,7 @@ def main():
         pkg_dir = info["pkg_dir"]
 
         inc_dirs = resolve_includes(info, collector, ksrc, dmod)
-        flags = ["-Wno-error"]
+        flags = ["-Wno-error", "-DCONFIG_BUILD_TARGET_TANZANITE=1"]
         for inc in inc_dirs:
             flags.append(f"-I{inc}")
         for d in info.get("local_defines") or []:
@@ -672,10 +672,19 @@ def main():
                 copt = copt.replace("-Werror=", "-Wno-error=")
             flags.append(copt)
 
-        # Deduplicate flags preserving order
+        # Deduplicate flags: keep LAST override for -DFOO=... defines so wifionly overrides cleanly
+        last_def = {}
+        for idx_f, fl in enumerate(flags):
+            if fl.startswith("-D"):
+                dkey = fl[2:].split("=", 1)[0]
+                last_def[dkey] = idx_f
         dedup_flags = []
         seen_f = set()
-        for fl in flags:
+        for idx_f, fl in enumerate(flags):
+            if fl.startswith("-D"):
+                dkey = fl[2:].split("=", 1)[0]
+                if last_def[dkey] != idx_f:
+                    continue
             if fl not in seen_f:
                 seen_f.add(fl)
                 dedup_flags.append(fl)
