@@ -230,9 +230,19 @@ jobs:
           make -C "$KSRC" O="$KOUT" ARCH=arm64 LLVM=1 STRIP=llvm-strip INSTALL_MOD_PATH="$KOUT/mod_stage" INSTALL_MOD_STRIP=1 modules_install
           rm -f "$KOUT/mod_stage/lib/modules/$KVER/build" "$KOUT/mod_stage/lib/modules/$KVER/source"
 
-          # Copy built tanzanite MTK DDK modules into extra/
+          # Copy built tanzanite MTK DDK modules into extra/ and remove conflicting non-MT6789 / duplicate-export modules!
           mkdir -p "$KOUT/mod_stage/lib/modules/$KVER/extra"
           cp -f "$KOUT/ddk_ko/"*.ko "$KOUT/mod_stage/lib/modules/$KVER/extra/"
+          rm -f \
+            "$KOUT/mod_stage/lib/modules/$KVER/extra/mtk-mmdvfs-v5.ko" \
+            "$KOUT/mod_stage/lib/modules/$KVER/extra/device-apc-common-legacy.ko" \
+            "$KOUT/mod_stage/lib/modules/$KVER/extra/vcp_status_v2.ko" \
+            "$KOUT/mod_stage/lib/modules/$KVER/extra/mtk-vmm-notifier-mt6993.ko" \
+            "$KOUT/mod_stage/lib/modules/$KVER/extra/mm-monitor-platform-mt6855.ko" \
+            "$KOUT/mod_stage/lib/modules/$KVER/extra/mm-monitor-platform-mt6858.ko" \
+            "$KOUT/mod_stage/lib/modules/$KVER/extra/mm-monitor-platform-mt6895.ko" \
+            "$KOUT/mod_stage/lib/modules/$KVER/extra/mm-monitor-platform-mt6991.ko" \
+            "$KOUT/mod_stage/lib/modules/$KVER/extra/mm-monitor-platform-mt6993.ko"
           llvm-strip --strip-debug "$KOUT/mod_stage/lib/modules/$KVER/extra/"*.ko 2>/dev/null || true
           depmod -b "$KOUT/mod_stage" "$KVER" || true
 

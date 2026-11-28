@@ -22,6 +22,7 @@ SEED_MODULES = [
     "pinctrl-mtk-v2",
     "pinctrl-mt6789",
     "pinctrl-mtk-common-v2_debug",
+    "mtk_wdt",
     "clk-common",
     "clk-mt6789",
     "clk-mt6789-bus",

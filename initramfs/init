@@ -22,6 +22,7 @@ KVER="$(uname -r)"
 if [ -d "/lib/modules/${KVER}" ]; then
     log "Loading early MT6789/tanzanite modules from /lib/modules/${KVER}..."
     for mod in \
+        mtk_wdt \
         pinctrl_mtk_v2 pinctrl_mt6789 \
         clk_common clk_mt6789 clk_mt6789_bus clk_mt6789_i2c clk_mt6789_impen \
         clk_mt6789_mmsys clk_mt6789_disp_dsc clk_mt6789_mfgcfg clk_mt6789_audiosys \
