@@ -49,8 +49,10 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.ccache
-          key: tanzanite-k612-ccache-${{ hashFiles('configs/**') }}
+          key: tanzanite-k612-full-ccache-${{ hashFiles('configs/**') }}-${{ hashFiles('scripts/build_mtk_ddk_modules.py') }}
           restore-keys: |
+            tanzanite-k612-full-ccache-${{ hashFiles('configs/**') }}-
+            tanzanite-k612-full-ccache-
             tanzanite-k612-ccache-
 
       - name: Shallow clone MiCode tanzanite-w-oss repositories
@@ -88,6 +90,103 @@ jobs:
             echo "0x00" > src/kernel_device_modules-6.12/drivers/input/touchscreen/FT3519T/include/pramboot/FT5452J_Pramboot_V4.1_20210427.i
           fi
 
+          # 4. Patch Panfrost for MT6789 (Mali-G57 MC2: vgpu+vsram_gpu supplies, MFG2+MFG3 core0/core1 domains,
+          #    and enable bus_clock CLK_MFGCFG_BG3D AFTER regulators & MFG power domains are turned ON!)
+          python3 - <<'PY'
+          # 4a. Add mediatek,mt6789-mali to panfrost_drv.c
+          drv_path = "src/kernel-6.12/drivers/gpu/drm/panfrost/panfrost_drv.c"
+          drv = open(drv_path, "r", encoding="utf-8").read()
+          anchor1 = 'static const char * const mediatek_mt8186_pm_domains[] = { "core0", "core1" };'
+          assert anchor1 in drv, "panfrost_drv.c anchor1 not found!"
+          mt6789_struct = '''static const char * const mediatek_mt6789_supplies[] = { "mali", "sram", NULL };
+          static const char * const mediatek_mt6789_pm_domains[] = { "core0", "core1" };
+          static const struct panfrost_compatible mediatek_mt6789_data = {
+          \t.num_supplies = ARRAY_SIZE(mediatek_mt6789_supplies) - 1,
+          \t.supply_names = mediatek_mt6789_supplies,
+          \t.num_pm_domains = ARRAY_SIZE(mediatek_mt6789_pm_domains),
+          \t.pm_domain_names = mediatek_mt6789_pm_domains,
+          };
+
+          '''
+          drv = drv.replace(anchor1, mt6789_struct + anchor1, 1)
+          anchor2 = '{ .compatible = "mediatek,mt8186-mali", .data = &mediatek_mt8186_data },'
+          assert anchor2 in drv, "panfrost_drv.c anchor2 not found!"
+          drv = drv.replace(anchor2, '{ .compatible = "mediatek,mt6789-mali", .data = &mediatek_mt6789_data },\n\t' + anchor2, 1)
+          open(drv_path, "w", encoding="utf-8").write(drv)
+          print("[patch] Added mediatek,mt6789-mali to panfrost_drv.c")
+
+          # 4b. Defer bus_clock clk_prepare_enable() until AFTER regulators & pm_domains are powered ON in panfrost_device.c
+          dev_path = "src/kernel-6.12/drivers/gpu/drm/panfrost/panfrost_device.c"
+          dev = open(dev_path, "r", encoding="utf-8").read()
+          old_bus = '''\tif (pfdev->bus_clock) {
+          \t\trate = clk_get_rate(pfdev->bus_clock);
+          \t\tdev_info(pfdev->dev, "bus_clock rate = %lu\\n", rate);
+
+          \t\terr = clk_prepare_enable(pfdev->bus_clock);
+          \t\tif (err)
+          \t\t\tgoto disable_clock;
+          \t}'''
+          new_bus = '''\tif (pfdev->bus_clock) {
+          \t\trate = clk_get_rate(pfdev->bus_clock);
+          \t\tdev_info(pfdev->dev, "bus_clock rate = %lu (deferred until pm_domains on)\\n", rate);
+          \t}'''
+          assert old_bus in dev, "panfrost_device.c bus_clock anchor not found!"
+          dev = dev.replace(old_bus, new_bus, 1)
+
+          old_pm = '''\terr = panfrost_pm_domain_init(pfdev);
+          \tif (err)
+          \t\tgoto out_reset;
+
+          \tpfdev->iomem = devm_platform_ioremap_resource(pfdev->pdev, 0);'''
+          new_pm = '''\terr = panfrost_pm_domain_init(pfdev);
+          \tif (err)
+          \t\tgoto out_reset;
+
+          \tif (pfdev->bus_clock) {
+          \t\terr = clk_prepare_enable(pfdev->bus_clock);
+          \t\tif (err)
+          \t\t\tgoto out_pm_domain;
+          \t}
+
+          \tpfdev->iomem = devm_platform_ioremap_resource(pfdev->pdev, 0);'''
+          assert old_pm in dev, "panfrost_device.c pm_domain anchor not found!"
+          dev = dev.replace(old_pm, new_pm, 1)
+          open(dev_path, "w", encoding="utf-8").write(dev)
+          print("[patch] Deferred bus_clock enable until after pm_domains in panfrost_device.c")
+
+          # 5. Guard fuel_gauge_set_fake_soh in hq_fg_class.c under CONFIG_HUAQIN_SOH2_SUPPORT
+          fg_path = "src/kernel_device_modules-6.12/drivers/power/supply/hq_chg/charger_class/hq_fg_class.c"
+          fg = open(fg_path, "r", encoding="utf-8").read()
+          old_fg = '''EXPORT_SYMBOL(fuel_gauge_set_soh);
+          #endif
+
+          int fuel_gauge_set_fake_soh(struct fuel_gauge_dev *fuel_gauge, int value)
+          {
+          \tif (!fuel_gauge || !fuel_gauge->ops)
+          \t\treturn -EINVAL;
+          \tif (fuel_gauge->ops->set_fake_soh == NULL)
+          \t\treturn -EOPNOTSUPP;
+          \treturn fuel_gauge->ops->set_fake_soh(fuel_gauge, value);
+          }
+          EXPORT_SYMBOL(fuel_gauge_set_fake_soh);'''
+          new_fg = '''EXPORT_SYMBOL(fuel_gauge_set_soh);
+
+          int fuel_gauge_set_fake_soh(struct fuel_gauge_dev *fuel_gauge, int value)
+          {
+          \tif (!fuel_gauge || !fuel_gauge->ops)
+          \t\treturn -EINVAL;
+          \tif (fuel_gauge->ops->set_fake_soh == NULL)
+          \t\treturn -EOPNOTSUPP;
+          \treturn fuel_gauge->ops->set_fake_soh(fuel_gauge, value);
+          }
+          EXPORT_SYMBOL(fuel_gauge_set_fake_soh);
+          #endif'''
+          if old_fg in fg:
+              fg = fg.replace(old_fg, new_fg, 1)
+              open(fg_path, "w", encoding="utf-8").write(fg)
+              print("[patch] Guarded fuel_gauge_set_fake_soh in hq_fg_class.c")
+          PY
+
       - name: Configure Linux 6.12.30 (GKI + MGK + Tanzanite Linux/Halium fragment)
         run: |
           set -e
@@ -111,7 +210,7 @@ jobs:
             olddefconfig
 
           echo "=== Key configured options ==="
-          grep -E "^CONFIG_(LOCALVERSION|DRM_PANEL_O7_38_0C_0A_DSC_VDO|TOUCHSCREEN_FT3519T|DEVICE_MODULES_MMC_MTK|PINCTRL_MT6789|COMMON_CLK_MT6789|DEVICE_MODULES_DRM_MEDIATEK|USB_MTK_HDRC|DEVICE_MODULES_PHY_MTK_TPHY|USB_CONFIGFS_RNDIS|VT|FRAMEBUFFER_CONSOLE|PSTORE_RAM|SYSVIPC|DEVTMPFS|DEBUG_INFO_NONE|DEBUG_INFO_BTF|LTO_NONE)=" ../../out/.config || true
+          grep -E "^CONFIG_(LOCALVERSION|DRM_PANFROST|DRM_PANEL_O7_38_0C_0A_DSC_VDO|TOUCHSCREEN_FT3519T|DEVICE_MODULES_MMC_MTK|PINCTRL_MT6789|COMMON_CLK_MT6789|DEVICE_MODULES_DRM_MEDIATEK|USB_MTK_HDRC|DEVICE_MODULES_PHY_MTK_TPHY|USB_CONFIGFS_RNDIS|VT|FRAMEBUFFER_CONSOLE|PSTORE_RAM|SYSVIPC|DEVTMPFS|DEBUG_INFO_NONE|DEBUG_INFO_BTF|LTO_NONE)=" ../../out/.config || true
           if grep -q "^CONFIG_DEBUG_INFO_BTF=y" ../../out/.config; then
             echo "ERROR: CONFIG_DEBUG_INFO_BTF is still enabled!" >&2
             exit 1
@@ -166,6 +265,14 @@ jobs:
           KO_CNT=$(wc -l < "$KOUT/built_device_modules.txt")
           echo "Built $KO_CNT MTK/tanzanite DDK modules!"
           test "$KO_CNT" -ge 10
+          ccache -s || true
+
+      - name: Save full ccache (core + DDK modules)
+        if: steps.cache-ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.ccache
+          key: tanzanite-k612-full-ccache-${{ hashFiles('configs/**') }}-${{ hashFiles('scripts/build_mtk_ddk_modules.py') }}
 
       - name: Compile mt6789.dtb + tanzanite.dtbo and pack exact tanzanite dt_table
         run: |
@@ -183,11 +290,35 @@ jobs:
           INC_FLAGS="-I$KOUT/dtbs -I$DMOD/include -I$DMOD/arch/arm64/boot/dts -I$DMOD/arch/arm64/boot/dts/mediatek -I$KSRC/scripts/dtc/include-prefixes -I$KSRC/include -I$KSRC/arch/arm64/boot/dts -I$KSRC/arch/arm64/boot/dts/mediatek"
 
           # Preprocess & compile base mt6789.dts with -@ (symbols intact so lk can overlay stock dtbo_b!)
-          # Append disabled /pe4 node so HyperOS 2 (5.10) stock dtbo_b's __fixups__ 'pe4' symbol resolves cleanly!
+          # 1. Append disabled /pe4 node so HyperOS 2 (5.10) stock dtbo_b's __fixups__ 'pe4' symbol resolves cleanly!
+          # 2. Override &mali (13000000.mali, Mali-G57 MC2 Valhall JM) for mainline Mesa Panfrost + PanVK!
           clang -E -nostdinc -undef -D__DTS__ -x assembler-with-cpp $INC_FLAGS \
             -o "$KOUT/dtbs/mt6789.dts.pp" \
             "$DMOD/arch/arm64/boot/dts/mediatek/mt6789.dts"
-          printf '\n/ { pe4: pe4 { status = "disabled"; }; };\n' >> "$KOUT/dtbs/mt6789.dts.pp"
+          cat >> "$KOUT/dtbs/mt6789.dts.pp" <<'DTEOF'
+
+          / {
+              pe4: pe4 {
+                  status = "disabled";
+              };
+          };
+
+          &mali {
+              compatible = "mediatek,mt6789-mali", "arm,mali-valhall-jm";
+              interrupts =
+                  <0 398 4 0>,
+                  <0 397 4 0>,
+                  <0 396 4 0>;
+              interrupt-names = "job", "mmu", "gpu";
+              clocks = <&topckgen_clk 10>, <&mfg_top_config_clk 0>;
+              clock-names = "core", "bus";
+              mali-supply = <&mt6358_vgpu_reg>;
+              sram-supply = <&mt6358_vsram_gpu_reg>;
+              power-domains = <&scpsys 4>, <&scpsys 5>;
+              power-domain-names = "core0", "core1";
+              status = "okay";
+          };
+          DTEOF
           dtc -@ -I dts -O dtb -Wno-unit_address_vs_reg -Wno-simple_bus_reg -Wno-avoid_unnecessary_addr_size -Wno-alias_paths -Wno-graph_child_address -Wno-graph_port -Wno-unique_unit_address \
             -o "$KOUT/dtbs/mt6789.dtb" "$KOUT/dtbs/mt6789.dts.pp"
 
@@ -293,18 +424,13 @@ jobs:
 
       - name: Pack boot_b.img and vendor_boot_b.img (exact tanzanite Header v4)
         run: |
-          set -e
+          set -euo pipefail
           KOUT=$(realpath out)
-          mkdir -p "$KOUT/dist" "$KOUT/gki"
-          touch "$KOUT/gki/__init__.py"
-
-          # Download AOSP mkbootimg.py + gki/generate_gki_certificate.py (supports Header v4 + vendor_boot v4)
-          curl -fSL https://android.googlesource.com/platform/system/tools/mkbootimg/+/refs/heads/main/mkbootimg.py?format=TEXT | base64 -d > "$KOUT/mkbootimg.py"
-          curl -fSL https://android.googlesource.com/platform/system/tools/mkbootimg/+/refs/heads/main/gki/generate_gki_certificate.py?format=TEXT | base64 -d > "$KOUT/gki/generate_gki_certificate.py"
-          chmod +x "$KOUT/mkbootimg.py"
+          MKBOOTIMG=$(realpath scripts/mkbootimg/mkbootimg.py)
+          mkdir -p "$KOUT/dist"
 
           # boot_b.img (v4, matching tanzanite boot_a: os=16.0.0 patch=2026-02)
-          python3 "$KOUT/mkbootimg.py" \
+          python3 "$MKBOOTIMG" \
             --header_version 4 \
             --kernel "$KOUT/arch/arm64/boot/Image.gz" \
             --ramdisk "$KOUT/initramfs.cpio.gz" \
@@ -314,7 +440,7 @@ jobs:
 
           # vendor_boot_b.img (v4, exact tanzanite vendor_boot_a addresses!)
           # kaddr=0x40000000, raddr=0x66f00000, tags=0x47c80000, dtb=0x47c80000, page=4096
-          python3 "$KOUT/mkbootimg.py" \
+          python3 "$MKBOOTIMG" \
             --header_version 4 \
             --pagesize 4096 \
             --base 0x40000000 \
@@ -326,6 +452,9 @@ jobs:
             --vendor_cmdline "bootopt=64S3,32N2,64N2 console=tty0 loglevel=8" \
             --vendor_ramdisk "$KOUT/vendor_ramdisk.cpio.gz" \
             --vendor_boot "$KOUT/dist/vendor_boot_b.img"
+
+          test -s "$KOUT/dist/boot_b.img"
+          test -s "$KOUT/dist/vendor_boot_b.img"
 
           cp "$KOUT/arch/arm64/boot/Image.gz" "$KOUT/dist/"
           cp "$KOUT/dtbs/mt6789-dttable.img" "$KOUT/dtbs/tanzanite-merged-dttable.img" "$KOUT/dtbs/tanzanite-merged.dtb" "$KOUT/dtbs/mt6789.dtb" "$KOUT/dtbs/tanzanite.dtbo" "$KOUT/dist/"

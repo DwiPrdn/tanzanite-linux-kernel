@@ -110,7 +110,11 @@ SEED_MODULES = [
     "lct_tp",
     "switch_class",
     "ft3519t",
+    "hq_fg_class",
     "mt6358-battery",
+    # Audio (MT6789 AFE + MT6366 codec)
+    "snd-soc-mt6789-afe",
+    "snd-soc-mt6366",
 ]
 
 
