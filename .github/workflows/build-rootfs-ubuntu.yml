@@ -1,0 +1,184 @@
+name: Build Ubuntu 26.04 ARM64 Rootfs for Tanzanite (MicroSD)
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "Ubuntu codename (resolute = 26.04 LTS, noble = 24.04 LTS)"
+        required: false
+        default: "resolute"
+        type: choice
+        options: ["resolute", "noble"]
+      desktop:
+        description: "Desktop / WM preset"
+        required: false
+        default: "minimal-wayland"
+        type: choice
+        options: ["minimal-wayland", "sway", "xfce", "kde-plasma"]
+
+jobs:
+  build-rootfs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Install rootfs builder tools (qemu-user-static + debootstrap)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            debootstrap qemu-user-static binfmt-support zstd tar curl ca-certificates ubuntu-keyring
+          # Ensure debootstrap knows resolute script (symlink from noble/gutsy if missing on 24.04 host)
+          if [ ! -e /usr/share/debootstrap/scripts/resolute ]; then
+            sudo ln -sf gutsy /usr/share/debootstrap/scripts/resolute
+          fi
+
+      - name: Bootstrap Ubuntu ${{ inputs.suite || 'resolute' }} arm64 rootfs
+        run: |
+          set -e
+          SUITE="${{ inputs.suite || 'resolute' }}"
+          ROOTFS="$PWD/rootfs"
+          sudo mkdir -p "$ROOTFS"
+          sudo debootstrap --arch=arm64 --variant=minbase \
+            --include=systemd,systemd-sysv,dbus,udev,kmod,sudo,locales,ca-certificates,apt-utils,initramfs-tools \
+            "$SUITE" "$ROOTFS" http://ports.ubuntu.com/ubuntu-ports
+
+      - name: Configure Ubuntu arm64 rootfs (USB RNDIS, SSH, packages, user tanzanite)
+        run: |
+          set -e
+          SUITE="${{ inputs.suite || 'resolute' }}"
+          DESKTOP="${{ inputs.desktop || 'minimal-wayland' }}"
+          ROOTFS="$PWD/rootfs"
+
+          # Enable universe & updates repos
+          sudo tee "$ROOTFS/etc/apt/sources.list" > /dev/null <<EOF
+          deb http://ports.ubuntu.com/ubuntu-ports ${SUITE} main restricted universe multiverse
+          deb http://ports.ubuntu.com/ubuntu-ports ${SUITE}-updates main restricted universe multiverse
+          deb http://ports.ubuntu.com/ubuntu-ports ${SUITE}-security main restricted universe multiverse
+          EOF
+
+          # Hostname & hosts
+          echo "tanzanite-linux" | sudo tee "$ROOTFS/etc/hostname" > /dev/null
+          sudo tee "$ROOTFS/etc/hosts" > /dev/null <<EOF
+          127.0.0.1 localhost
+          127.0.1.1 tanzanite-linux
+          ::1 localhost ip6-localhost ip6-loopback
+          EOF
+
+          # fstab for MicroSD mmcblk0p2
+          sudo tee "$ROOTFS/etc/fstab" > /dev/null <<EOF
+          /dev/mmcblk0p2  /     ext4   rw,noatime,errors=remount-ro  0  1
+          tmpfs           /tmp  tmpfs  defaults,nosuid,nodev         0  0
+          EOF
+
+          # DNS fallback for chroot apt
+          sudo cp /etc/resolv.conf "$ROOTFS/etc/resolv.conf"
+
+          # Mount pseudo-fs for chroot
+          sudo mount --bind /dev "$ROOTFS/dev"
+          sudo mount --bind /dev/pts "$ROOTFS/dev/pts"
+          sudo mount -t proc proc "$ROOTFS/proc"
+          sudo mount -t sysfs sysfs "$ROOTFS/sys"
+
+          EXTRA_PKGS="iproute2 iputils-ping network-manager openssh-server nano vim curl wget git htop usbutils evtest fbset drm-info kbd console-setup zstd bash-completion"
+          case "$DESKTOP" in
+            minimal-wayland)
+              EXTRA_PKGS="$EXTRA_PKGS weston wayland-utils seatd greetd"
+              ;;
+            sway)
+              EXTRA_PKGS="$EXTRA_PKGS sway swaybg foot seatd greetd xwayland wayland-utils"
+              ;;
+            xfce)
+              EXTRA_PKGS="$EXTRA_PKGS xfce4 xfce4-terminal weston xwayland seatd greetd"
+              ;;
+            kde-plasma)
+              EXTRA_PKGS="$EXTRA_PKGS plasma-desktop konsole sddm xwayland wayland-utils"
+              ;;
+          esac
+
+          sudo chroot "$ROOTFS" /bin/bash -e <<CHROOT
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends $EXTRA_PKGS
+          apt-get clean
+          rm -rf /var/lib/apt/lists/*
+
+          # Create user tanzanite (password: tanzanite) with passwordless sudo & video/input/render groups
+          useradd -m -s /bin/bash -G sudo,video,input,render,audio,plugdev,netdev tanzanite || true
+          echo "tanzanite:tanzanite" | chpasswd
+          echo "root:tanzanite" | chpasswd
+          echo "tanzanite ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/tanzanite
+          chmod 0440 /etc/sudoers.d/tanzanite
+
+          # Enable SSH (allow password login for USB RNDIS convenience)
+          sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config
+          sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
+          systemctl enable ssh || true
+          systemctl enable NetworkManager || true
+          systemctl enable seatd || true
+          CHROOT
+
+          # Install automatic USB RNDIS networking systemd service (10.15.19.82) so PC can ALWAYS SSH in!
+          sudo tee "$ROOTFS/usr/local/sbin/tanzanite-usb-rndis.sh" > /dev/null <<'USBSH'
+          #!/bin/sh
+          mount -t configfs configfs /sys/kernel/config 2>/dev/null || true
+          G=/sys/kernel/config/usb_gadget/g1
+          if [ ! -d "$G" ]; then
+            mkdir -p "$G" || exit 0
+            echo 0x18d1 > "$G/idVendor"
+            echo 0xd001 > "$G/idProduct"
+            mkdir -p "$G/strings/0x409"
+            echo "tanzanite-linux" > "$G/strings/0x409/serialnumber"
+            echo "Redmi" > "$G/strings/0x409/manufacturer"
+            echo "Tanzanite Ubuntu 26.04" > "$G/strings/0x409/product"
+            mkdir -p "$G/configs/c.1/strings/0x409"
+            echo "RNDIS" > "$G/configs/c.1/strings/0x409"
+            mkdir -p "$G/functions/rndis.usb0"
+            ln -sf "$G/functions/rndis.usb0" "$G/configs/c.1/"
+          fi
+          UDC=$(ls /sys/class/udc 2>/dev/null | head -n 1)
+          if [ -n "$UDC" ]; then
+            echo "$UDC" > "$G/UDC" 2>/dev/null || true
+            sleep 1
+            ip link set usb0 up 2>/dev/null || true
+            ip addr replace 10.15.19.82/24 dev usb0 2>/dev/null || true
+          fi
+          USBSH
+          sudo chmod 0755 "$ROOTFS/usr/local/sbin/tanzanite-usb-rndis.sh"
+
+          sudo tee "$ROOTFS/etc/systemd/system/tanzanite-usb-rndis.service" > /dev/null <<'SVC'
+          [Unit]
+          Description=Tanzanite USB RNDIS Networking (10.15.19.82)
+          After=local-fs.target
+          Before=ssh.service
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/usr/local/sbin/tanzanite-usb-rndis.sh
+
+          [Install]
+          WantedBy=multi-user.target
+          SVC
+          sudo ln -sf /etc/systemd/system/tanzanite-usb-rndis.service \
+            "$ROOTFS/etc/systemd/system/multi-user.target.wants/tanzanite-usb-rndis.service"
+
+          # Unmount chroot mounts cleanly
+          sudo umount -lf "$ROOTFS/sys" "$ROOTFS/proc" "$ROOTFS/dev/pts" "$ROOTFS/dev" || true
+
+      - name: Pack rootfs tarball (.tar.zst)
+        run: |
+          SUITE="${{ inputs.suite || 'resolute' }}"
+          DESKTOP="${{ inputs.desktop || 'minimal-wayland' }}"
+          mkdir -p out_rootfs
+          sudo tar --numeric-owner -C "$PWD/rootfs" -cf - . | zstd -T0 -12 -o "out_rootfs/ubuntu-${SUITE}-arm64-${DESKTOP}-tanzanite.tar.zst"
+          ls -lh out_rootfs/
+
+      - name: Upload Ubuntu arm64 rootfs artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu-arm64-rootfs-${{ inputs.suite || 'resolute' }}-${{ inputs.desktop || 'minimal-wayland' }}
+          path: out_rootfs/
+          retention-days: 14
