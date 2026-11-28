@@ -79,9 +79,13 @@ jobs:
             sed -i 's|mtk_ipi_send(&scp_ipidev, IPI_OUT_TP_PS|/* Linux dualboot: skip proprietary SCP prox IPI */ (void)tp_ps_data; // mtk_ipi_send(\&scp_ipidev, IPI_OUT_TP_PS|g' \
               src/kernel_device_modules-6.12/drivers/input/touchscreen/FT3519T/focaltech_core.c
           fi
-          mkdir -p src/kernel_device_modules-6.12/drivers/input/touchscreen/FT3519T/include/firmware
+          mkdir -p src/kernel_device_modules-6.12/drivers/input/touchscreen/FT3519T/include/firmware \
+                   src/kernel_device_modules-6.12/drivers/input/touchscreen/FT3519T/include/pramboot
           if [ ! -f src/kernel_device_modules-6.12/drivers/input/touchscreen/FT3519T/include/firmware/fw_sample.i ]; then
             echo "0x00" > src/kernel_device_modules-6.12/drivers/input/touchscreen/FT3519T/include/firmware/fw_sample.i
+          fi
+          if [ ! -f src/kernel_device_modules-6.12/drivers/input/touchscreen/FT3519T/include/pramboot/FT5452J_Pramboot_V4.1_20210427.i ]; then
+            echo "0x00" > src/kernel_device_modules-6.12/drivers/input/touchscreen/FT3519T/include/pramboot/FT5452J_Pramboot_V4.1_20210427.i
           fi
 
       - name: Configure Linux 6.12.30 (GKI + MGK + Tanzanite Linux/Halium fragment)
@@ -239,7 +243,9 @@ jobs:
           echo "Downloading busybox-static arm64: $BB_PKG"
           curl -fSL "http://ports.ubuntu.com/ubuntu-ports/${BB_PKG}" -o "$KOUT/bb_tmp/busybox.deb"
           dpkg-deb -x "$KOUT/bb_tmp/busybox.deb" "$KOUT/bb_tmp/ext"
-          cp "$KOUT/bb_tmp/ext/bin/busybox" "$KOUT/initramfs_root/bin/busybox"
+          BB_BIN=$(find "$KOUT/bb_tmp/ext" -name busybox -type f | head -n 1)
+          test -n "$BB_BIN"
+          cp "$BB_BIN" "$KOUT/initramfs_root/bin/busybox"
           chmod 0755 "$KOUT/initramfs_root/bin/busybox"
           file "$KOUT/initramfs_root/bin/busybox"
 
