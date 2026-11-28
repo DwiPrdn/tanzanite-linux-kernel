@@ -122,12 +122,10 @@ SEED_MODULES = [
     "subpmic_charger",
     "subpmic_sy",
     "subpmic_sy_charger",
-    # UFS 2.2 Internal Storage (enables read-only vendor_a firmware copy & 1-click switch-slot!)
-    "ufs-mediatek-mod",
-    # Audio (MT6789 AFE + MT6366 + SmartPA + NVMEM efuse + CCCI smem)
+    # Audio (MT6789 AFE + MT6366 + SmartPA + NVMEM efuse; get_smem_phy_start_addr stubbed in ccci_util_lib)
     "nvmem_mtk-devinfo",
     "nvmem-mt635x-efuse",
-    "ccci_md_all",
+    "ccci_util_lib",
     "snd-soc-mt6789-afe",
     "snd-soc-mt6366",
     "snd-soc-sipa",
@@ -302,6 +300,7 @@ class BazelCollector:
             "None": None,
             "kernel_version": "6.12",
             "KERNEL_VERSION": "kernel-6.12",
+            "KERNEL_BUILD_VARIANT": "user",
             "DEFCONFIG_OVERLAYS": "",
             "glob": glob_fn,
             "select": select_fn,
@@ -324,56 +323,59 @@ class BazelCollector:
             "print": lambda *a, **kw: None,
         }
 
-        def _load(bzl_ref, *symbols, **kw_symbols):
-            # Resolve local .bzl files inside kernel_device_modules-6.12
-            target_path = None
-            if bzl_ref.startswith("//kernel_device_modules-"):
-                sub = re.sub(r"^//kernel_device_modules-[^/]+/?", "", bzl_ref)
-                sub = sub.replace(":", "/")
-                cand = os.path.join(self.dmod_root, sub)
-                if os.path.isfile(cand):
-                    target_path = cand
-            elif bzl_ref.startswith("//vendor/mediatek/kernel_modules/") and self.ext_dmod_root:
-                sub = re.sub(r"^//vendor/mediatek/kernel_modules/?", "", bzl_ref).replace(":", "/")
-                cand = os.path.join(self.ext_dmod_root, sub)
-                if os.path.isfile(cand):
-                    target_path = cand
-            elif not bzl_ref.startswith("//") and not bzl_ref.startswith("@"):
-                rel = bzl_ref.lstrip(":")
-                cand = os.path.join(pkg_dir, rel)
-                if os.path.isfile(cand):
-                    target_path = cand
+        def _make_loader(target_env, cur_dir):
+            def _load(bzl_ref, *symbols, **kw_symbols):
+                # Resolve local .bzl files inside kernel_device_modules-6.12 or ext_dmod_root
+                target_path = None
+                if bzl_ref.startswith("//kernel_device_modules-"):
+                    sub = re.sub(r"^//kernel_device_modules-[^/]+/?", "", bzl_ref)
+                    sub = sub.replace(":", "/")
+                    cand = os.path.join(self.dmod_root, sub)
+                    if os.path.isfile(cand):
+                        target_path = cand
+                elif bzl_ref.startswith("//vendor/mediatek/kernel_modules/") and self.ext_dmod_root:
+                    sub = re.sub(r"^//vendor/mediatek/kernel_modules/?", "", bzl_ref).replace(":", "/")
+                    cand = os.path.join(self.ext_dmod_root, sub)
+                    if os.path.isfile(cand):
+                        target_path = cand
+                elif not bzl_ref.startswith("//") and not bzl_ref.startswith("@"):
+                    rel = bzl_ref.lstrip(":")
+                    cand = os.path.join(cur_dir, rel)
+                    if os.path.isfile(cand):
+                        target_path = cand
 
-            loaded_ns = {}
-            if target_path and os.path.isfile(target_path):
-                bzl_env = dict(env)
-                try:
-                    code = open(target_path, "r", encoding="utf-8", errors="replace").read()
-                    exec(compile(code, target_path, "exec"), bzl_env)
-                    loaded_ns = bzl_env
-                except Exception as exc:
-                    self.parse_errors.append(f"{target_path}: {exc}")
+                loaded_ns = {}
+                if target_path and os.path.isfile(target_path):
+                    bzl_env = dict(env)
+                    bzl_env["load"] = _make_loader(bzl_env, os.path.dirname(target_path))
+                    try:
+                        code = open(target_path, "r", encoding="utf-8", errors="replace").read()
+                        exec(compile(code, target_path, "exec"), bzl_env)
+                        loaded_ns = bzl_env
+                    except Exception as exc:
+                        self.parse_errors.append(f"{target_path}: {exc}")
 
-            for sym in symbols:
-                if sym in loaded_ns:
-                    env[sym] = loaded_ns[sym]
-                elif sym not in env:
-                    # Unknown macro/value from external repo
-                    if sym.startswith("define_") or sym.endswith("_ko") or sym.endswith("_module"):
-                        env[sym] = _register_ko
-                    elif sym.isupper():
-                        env[sym] = ""
+                for sym in symbols:
+                    if sym in loaded_ns:
+                        target_env[sym] = loaded_ns[sym]
+                    elif sym not in target_env:
+                        # Unknown macro/value from external repo
+                        if sym.startswith("define_") or sym.endswith("_ko") or sym.endswith("_module"):
+                            target_env[sym] = _register_ko
+                        elif sym.isupper():
+                            target_env[sym] = ""
+                        else:
+                            target_env[sym] = _noop
+                for alias_name, orig_sym in kw_symbols.items():
+                    if orig_sym in loaded_ns:
+                        target_env[alias_name] = loaded_ns[orig_sym]
+                    elif orig_sym in target_env:
+                        target_env[alias_name] = target_env[orig_sym]
                     else:
-                        env[sym] = _noop
-            for alias_name, orig_sym in kw_symbols.items():
-                if orig_sym in loaded_ns:
-                    env[alias_name] = loaded_ns[orig_sym]
-                elif orig_sym in env:
-                    env[alias_name] = env[orig_sym]
-                else:
-                    env[alias_name] = _noop
+                        target_env[alias_name] = _noop
+            return _load
 
-        env["load"] = _load
+        env["load"] = _make_loader(env, pkg_dir)
         return env
 
     def _scan_tree(self, base_root: str, pkg_prefix: str = ""):
@@ -484,6 +486,8 @@ def resolve_includes(target: dict, collector: BazelCollector, ksrc: str, dmod: s
         os.path.join(dmod, "drivers/gpu/drm/mediatek/mediatek_v2/v1/mi_disp"),
         os.path.join(ksrc, "drivers/ufs/core"),
         os.path.join(ksrc, "drivers/ufs/host"),
+        os.path.join(os.path.dirname(dmod), "vendor/mediatek/kernel_modules/connectivity/bt/mt66xx/include"),
+        os.path.join(os.path.dirname(dmod), "vendor/mediatek/kernel_modules/connectivity/bt/mt66xx/include/btif"),
     ]:
         if os.path.isdir(common) and common not in inc_dirs:
             inc_dirs.append(common)

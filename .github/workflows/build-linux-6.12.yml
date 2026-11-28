@@ -330,6 +330,33 @@ jobs:
           ddrv = ddrv.replace(reg_anchor, reg_anchor + "\n\tdrm_fbdev_client_setup(drm, NULL);", 1)
           open(drm_drv_path, "w", encoding="utf-8").write(ddrv)
           print("[patch] Added /dev/fb0 DRM fbdev emulation (Tux + TTY) to mtk_drm_drv.c")
+
+          # 7. Disable AMOLED 2s ESD recovery check loop in panel-o7-38-0c-0a-dsc-vdo.c
+          #    (prevents disp_echk from blanking Plymouth, /dev/fb0 TTY, and Weston every 2s!)
+          panel_path = "src/kernel_device_modules-6.12/drivers/gpu/drm/panel/panel-o7-38-0c-0a-dsc-vdo.c"
+          panel = open(panel_path, "r", encoding="utf-8").read()
+          assert ".esd_check_enable = 1" in panel, "panel esd_check_enable anchor not found!"
+          panel = panel.replace(".esd_check_enable = 1", ".esd_check_enable = 0")
+          open(panel_path, "w", encoding="utf-8").write(panel)
+          print("[patch] Disabled panel esd_check_enable (stops 2s blanking on Plymouth/TTY/Weston)")
+
+          # 8. Export get_smem_phy_start_addr() fallback in ccci_util_dummy.c (modem off in Linux)
+          #    so BOTH Audio (snd-soc-mtk-common / mt6789-mt6366) AND WiFi/BT (wmt_drv) load cleanly!
+          ccci_dummy_path = "src/kernel_device_modules-6.12/drivers/misc/mediatek/ccci_util/ccci_util_dummy.c"
+          cdum = open(ccci_dummy_path, "r", encoding="utf-8").read()
+          if "get_smem_phy_start_addr" not in cdum:
+              cdum = '#include "mtk_ccci_common.h"\n' + cdum + """
+
+          phys_addr_t __weak get_smem_phy_start_addr(int id, enum SMEM_USER_ID user_id, int *size_o)
+          {
+          \tif (size_o)
+          \t\t*size_o = 0;
+          \treturn 0;
+          }
+          EXPORT_SYMBOL(get_smem_phy_start_addr);
+          """
+              open(ccci_dummy_path, "w", encoding="utf-8").write(cdum)
+              print("[patch] Exported weak get_smem_phy_start_addr() fallback in ccci_util_dummy.c")
           PY
 
       - name: Configure Linux 6.12.30 (GKI + MGK + Tanzanite Linux/Halium fragment)
@@ -407,6 +434,19 @@ jobs:
             --out-ko-dir "$KOUT/ddk_ko" \
             --jobs "$(nproc)" \
             --cc "ccache clang" 2>&1 | tee "$KOUT/device_modules_build.log"
+
+          # Also build mainline Linux 6.12 ufs-mediatek.ko (compatible="mediatek,mt8183-ufshci")
+          # cleanly out-of-tree with ZERO Xiaomi mi_ufs/rpmb dependencies!
+          mkdir -p "$KOUT/ufs_mtk_build"
+          cp -f "$KSRC/drivers/ufs/host/ufs-mediatek.c" "$KSRC/drivers/ufs/host/ufs-mediatek.h" "$KSRC/drivers/ufs/host/ufs-mediatek-trace.h" "$KOUT/ufs_mtk_build/"
+          cat > "$KOUT/ufs_mtk_build/Kbuild" <<EOF
+          ccflags-y += -I$KSRC/drivers/ufs/core -I$KSRC/drivers/ufs/host -I$KOUT/ufs_mtk_build -Wno-error
+          obj-m := ufs-mediatek.o
+          EOF
+          make -j"$(nproc)" -C "$KSRC" O="$KOUT" M="$KOUT/ufs_mtk_build" \
+            ARCH=arm64 LLVM=1 LLVM_IAS=1 CC="ccache clang" modules
+          cp -f "$KOUT/ufs_mtk_build/ufs-mediatek.ko" "$KOUT/ddk_ko/ufs-mediatek.ko"
+          echo "Built mainline ufs-mediatek.ko cleanly!"
 
           find "$KOUT/ddk_ko" -name "*.ko" | sort | tee "$KOUT/built_device_modules.txt"
           KO_CNT=$(wc -l < "$KOUT/built_device_modules.txt")
@@ -523,7 +563,12 @@ jobs:
             "$KOUT/mod_stage/lib/modules/$KVER/extra/mm-monitor-platform-mt6858.ko" \
             "$KOUT/mod_stage/lib/modules/$KVER/extra/mm-monitor-platform-mt6895.ko" \
             "$KOUT/mod_stage/lib/modules/$KVER/extra/mm-monitor-platform-mt6991.ko" \
-            "$KOUT/mod_stage/lib/modules/$KVER/extra/mm-monitor-platform-mt6993.ko"
+            "$KOUT/mod_stage/lib/modules/$KVER/extra/mm-monitor-platform-mt6993.ko" \
+            "$KOUT/mod_stage/lib/modules/$KVER/extra/rt-regmap.ko" \
+            "$KOUT/mod_stage/lib/modules/$KVER/extra/conninfra.ko" \
+            "$KOUT/mod_stage/lib/modules/$KVER/extra/bt_drv_6858.ko" \
+            "$KOUT/mod_stage/lib/modules/$KVER/extra/bt_drv_6895.ko" \
+            "$KOUT/mod_stage/lib/modules/$KVER/extra/ufs-mediatek-mod.ko"
           llvm-strip --strip-debug "$KOUT/mod_stage/lib/modules/$KVER/extra/"*.ko 2>/dev/null || true
           depmod -b "$KOUT/mod_stage" "$KVER" || true
 
