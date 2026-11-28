@@ -31,7 +31,7 @@ if [ -d "/lib/modules/${KVER}" ]; then
         cqhci mtk_mmc_autok mtk_mmc \
         phy_generic phy_mtk_tphy musb_hdrc musb_main musb_boost extcon_mtk_usb \
         mtk_smi mtk_iommu mtk_icc_core mmqos_common mtk_cmdq_drv_ext cmdq_platform_mt6789 \
-        mtk_mml mtk_sync mtk_panel_ext leds_mtk hqsysfs mediatek_drm \
+        mtk_mml mtk_sync mtk_panel_ext leds_mtk hqsysfs mediatek_drm_v1 mediatek_drm \
         panel_o7_38_0c_0a_dsc_vdo leds_mtk_disp \
         xiaomi lct_tp switch_class ft3519t; do
         modprobe "$mod" 2>/dev/null || true

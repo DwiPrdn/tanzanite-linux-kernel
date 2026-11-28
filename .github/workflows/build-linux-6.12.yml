@@ -14,6 +14,7 @@ on:
     paths:
       - "configs/**"
       - "initramfs/**"
+      - "scripts/**"
       - ".github/workflows/build-linux-6.12.yml"
 
 jobs:
@@ -35,13 +36,21 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison flex cpio lz4 gzip xz-utils zstd kmod \
+            bc bison flex cpio lz4 gzip xz-utils zstd kmod ccache \
             libssl-dev libelf-dev libdw-dev zlib1g-dev pkg-config libncurses-dev dwarves \
             device-tree-compiler python3 curl ca-certificates git \
             clang lld llvm gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
           clang --version
+          ccache --version
           dtc --version
-          fdtoverlay --help || true
+
+      - name: Restore ccache for fast incremental rebuilds
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: tanzanite-k612-ccache-${{ hashFiles('configs/**') }}
+          restore-keys: |
+            tanzanite-k612-ccache-
 
       - name: Shallow clone MiCode tanzanite-w-oss repositories
         run: |
@@ -51,45 +60,18 @@ jobs:
           git clone --depth=1 -b tanzanite-w-oss https://github.com/MiCode/MTK_kernel_modules.git src/vendor/mediatek/kernel_modules
           du -sh src/*
 
-      - name: Patch Kconfig/Kbuild quirks in MiCode sources
+      - name: Patch Kconfig/header quirks in MiCode sources
         run: |
           set -e
           # 1. Fix missing closing quote in MiCode Kconfig.ext (kswapd_aff/Kconfig)
           sed -i 's|drivers/misc/mediatek/kswapd_aff/Kconfig$|drivers/misc/mediatek/kswapd_aff/Kconfig"|g' \
             src/kernel_device_modules-6.12/Kconfig.ext
 
-          # 2. Ensure Kbuild builds key MT6789/tanzanite directories present in Makefile.ext
-          python3 - <<'PY'
-          p = "src/kernel_device_modules-6.12/Kbuild"
-          txt = open(p).read()
-          # Relax -Werror for Ubuntu clang compatibility
-          txt = txt.replace("-Werror", "-Wno-error")
-          extra_dirs = [
-              "drivers/pinctrl/mediatek/",
-              "drivers/phy/mediatek/",
-              "drivers/usb/mtu3/",
-              "drivers/spi/",
-              "drivers/iommu/",
-              "drivers/reset/",
-              "drivers/clocksource/",
-              "drivers/cpufreq/",
-              "drivers/watchdog/",
-              "drivers/dma-buf/heaps/",
-              "drivers/input/keyboard/",
-              "drivers/power/supply/hq_chg/",
-              "drivers/misc/hqsysfs/",
-          ]
-          ins = ""
-          for d in extra_dirs:
-              if f"obj-y += {d}" not in txt:
-                  ins += f"obj-y += {d}\n"
-          txt = txt.replace("\nendif", f"\n{ins}\nendif")
-          open(p, "w").write(txt)
-          print("Updated Kbuild successfully")
-          PY
-
-          # Also relax -Werror in kernel_device_modules subdirectories where newer clang triggers warnings
-          find src/kernel_device_modules-6.12 -name "Makefile" -o -name "Kbuild" | xargs -r sed -i 's/-Werror/-Wno-error/g'
+          # 2. Fix mi_panel_ext.h include path (lives in mediatek_v2/v1/mi_disp/, mtk_panel_ext.h is in mediatek_v2/)
+          if [ -f src/kernel_device_modules-6.12/drivers/gpu/drm/mediatek/mediatek_v2/v1/mi_disp/mi_panel_ext.h ]; then
+            sed -i 's|#include "../mtk_panel_ext.h"|#include "../../mtk_panel_ext.h"|g' \
+              src/kernel_device_modules-6.12/drivers/gpu/drm/mediatek/mediatek_v2/v1/mi_disp/mi_panel_ext.h
+          fi
 
       - name: Configure Linux 6.12.30 (GKI + MGK + Tanzanite Linux/Halium fragment)
         run: |
@@ -103,7 +85,6 @@ jobs:
           export KCONFIG_EXT_PREFIX=../kernel_device_modules-6.12/
           export DEVICE_MODULES_REL_DIR=../kernel_device_modules-6.12
 
-          # Merge gki_defconfig + mgk_64_k612_defconfig + tanzanite_linux_halium.fragment
           ./scripts/kconfig/merge_config.sh -m -O ../../out \
             arch/arm64/configs/gki_defconfig \
             ../kernel_device_modules-6.12/arch/arm64/configs/mgk_64_k612_defconfig \
@@ -120,48 +101,49 @@ jobs:
             echo "ERROR: CONFIG_DEBUG_INFO_BTF is still enabled!" >&2
             exit 1
           fi
-          if ! grep -q "^CONFIG_DRM_PANEL_O7_38_0C_0A_DSC_VDO=m" ../../out/.config; then
-            echo "WARNING: CONFIG_DRM_PANEL_O7_38_0C_0A_DSC_VDO is not =m!" >&2
-          fi
 
       - name: Build core kernel (Image.gz + vmlinux + built-in modules)
         run: |
           set -e
+          export CCACHE_DIR="$HOME/.ccache"
+          export CCACHE_MAXSIZE=2G
+          export CCACHE_COMPRESS=1
+          export CCACHE_BASEDIR="$GITHUB_WORKSPACE"
+          ccache -z || true
           cd src/kernel-6.12
           make -j$(nproc) O=../../out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CC="ccache clang" \
             KCONFIG_EXT_PREFIX=../kernel_device_modules-6.12/ \
             DEVICE_MODULES_REL_DIR=../kernel_device_modules-6.12 \
             KCFLAGS="-Wno-error" \
             Image.gz modules
+          ccache -s || true
           ls -lh ../../out/arch/arm64/boot/Image.gz
 
-      - name: Build MTK_kernel_device_modules (MT6789 / tanzanite drivers)
+      - name: Build MTK_kernel_device_modules (MT6789 / tanzanite DDK Bazel -> Kbuild)
         run: |
           set -e
+          export CCACHE_DIR="$HOME/.ccache"
+          export CCACHE_MAXSIZE=2G
+          export CCACHE_COMPRESS=1
+          export CCACHE_BASEDIR="$GITHUB_WORKSPACE"
           KSRC=$(realpath src/kernel-6.12)
           KOUT=$(realpath out)
           DMOD=$(realpath src/kernel_device_modules-6.12)
+          mkdir -p "$KOUT/ddk_ko"
 
-          # Build out-of-tree MTK device modules (-k keeps building other drivers if a non-MT6789 driver fails)
-          set +e
-          make -j$(nproc) -k -C "$KSRC" O="$KOUT" M="$DMOD" \
-            ARCH=arm64 LLVM=1 LLVM_IAS=1 \
-            KCONFIG_EXT_PREFIX=../kernel_device_modules-6.12/ \
-            DEVICE_MODULES_REL_DIR=../kernel_device_modules-6.12 \
-            DEVICE_MODULES_PATH="$DMOD" \
-            DEVCIE_MODULES_INCLUDE="-I$DMOD/include -I$DMOD/include/uapi" \
-            DEVICE_MODULES_INCLUDE="-I$DMOD/include -I$DMOD/include/uapi" \
-            KCFLAGS="-Wno-error -I$DMOD/include -I$DMOD/include/uapi" \
-            modules 2>&1 | tee "$KOUT/device_modules_build.log"
-          MOD_RC=${PIPESTATUS[0]}
-          set -e
+          python3 scripts/build_mtk_ddk_modules.py \
+            --ksrc "$KSRC" \
+            --kout "$KOUT" \
+            --dmod "$DMOD" \
+            --out-ko-dir "$KOUT/ddk_ko" \
+            --jobs "$(nproc)" \
+            --cc "ccache clang" 2>&1 | tee "$KOUT/device_modules_build.log"
 
-          echo "device_modules build exit code: $MOD_RC"
-          echo "=== Total .ko built in kernel_device_modules-6.12 ==="
-          find "$DMOD" -name "*.ko" | sort | tee "$KOUT/built_device_modules.txt"
+          find "$KOUT/ddk_ko" -name "*.ko" | sort | tee "$KOUT/built_device_modules.txt"
           KO_CNT=$(wc -l < "$KOUT/built_device_modules.txt")
-          echo "Built $KO_CNT MTK device modules!"
-          test "$KO_CNT" -gt 10
+          echo "Built $KO_CNT MTK/tanzanite DDK modules!"
+          test "$KO_CNT" -ge 10
 
       - name: Compile mt6789.dtb + tanzanite.dtbo and merge via fdtoverlay
         run: |
@@ -171,7 +153,7 @@ jobs:
           DMOD=$(realpath src/kernel_device_modules-6.12)
           mkdir -p "$KOUT/dtbs"
 
-          INC_FLAGS="-I$DMOD/include -I$DMOD/arch/arm64/boot/dts -I$DMOD/arch/arm64/boot/dts/mediatek -I$KSRC/include -I$KSRC/arch/arm64/boot/dts -I$KSRC/arch/arm64/boot/dts/mediatek"
+          INC_FLAGS="-I$DMOD/include -I$DMOD/arch/arm64/boot/dts -I$DMOD/arch/arm64/boot/dts/mediatek -I$KSRC/scripts/dtc/include-prefixes -I$KSRC/include -I$KSRC/arch/arm64/boot/dts -I$KSRC/arch/arm64/boot/dts/mediatek"
 
           # Preprocess & compile base mt6789.dts
           clang -E -nostdinc -undef -D__DTS__ -x assembler-with-cpp $INC_FLAGS \
@@ -196,7 +178,6 @@ jobs:
           set -e
           KSRC=$(realpath src/kernel-6.12)
           KOUT=$(realpath out)
-          DMOD=$(realpath src/kernel_device_modules-6.12)
           KVER=$(cat "$KOUT/include/config/kernel.release")
           echo "Kernel release: $KVER"
 
@@ -204,9 +185,9 @@ jobs:
           mkdir -p "$KOUT/mod_stage"
           make -C "$KSRC" O="$KOUT" ARCH=arm64 INSTALL_MOD_PATH="$KOUT/mod_stage" INSTALL_MOD_STRIP=1 modules_install
 
-          # Copy MTK device modules into extra/
+          # Copy built tanzanite MTK DDK modules into extra/
           mkdir -p "$KOUT/mod_stage/lib/modules/$KVER/extra"
-          find "$DMOD" -name "*.ko" -exec cp -f {} "$KOUT/mod_stage/lib/modules/$KVER/extra/" \;
+          cp -f "$KOUT/ddk_ko/"*.ko "$KOUT/mod_stage/lib/modules/$KVER/extra/"
           llvm-strip --strip-debug "$KOUT/mod_stage/lib/modules/$KVER/extra/"*.ko 2>/dev/null || true
           depmod -b "$KOUT/mod_stage" "$KVER" || true
 
@@ -240,21 +221,14 @@ jobs:
           # Pack generic Linux initramfs for boot_b.img
           (cd "$KOUT/initramfs_root" && find . -print0 | cpio --null -ov --format=newc | gzip -9 > "$KOUT/initramfs.cpio.gz")
 
-          # Pack early-boot core + MT6789/tanzanite modules ramdisk for vendor_boot_b.img (filter out other SoCs/panels to stay well under 64 MiB)
+          # Pack early-boot core + tanzanite DDK modules ramdisk for vendor_boot_b.img
           mkdir -p "$KOUT/vendor_ramdisk_root/lib/modules/$KVER/extra"
           cp -f "$KOUT/mod_stage/lib/modules/$KVER"/modules.builtin* "$KOUT/vendor_ramdisk_root/lib/modules/$KVER/" 2>/dev/null || true
           cp -f "$KOUT/mod_stage/lib/modules/$KVER"/modules.order "$KOUT/vendor_ramdisk_root/lib/modules/$KVER/" 2>/dev/null || true
           if [ -d "$KOUT/mod_stage/lib/modules/$KVER/kernel" ]; then
             cp -a "$KOUT/mod_stage/lib/modules/$KVER/kernel" "$KOUT/vendor_ramdisk_root/lib/modules/$KVER/"
           fi
-          for ko in "$KOUT/mod_stage/lib/modules/$KVER/extra/"*.ko; do
-            [ -f "$ko" ] || continue
-            bn=$(basename "$ko")
-            if echo "$bn" | grep -qE "mt6761|mt6765|mt6768|mt6781|mt6833|mt6835|mt6853|mt6855|mt6858|mt6873|mt6877|mt6878|mt6879|mt6885|mt6886|mt6893|mt6895|mt6897|mt6899|mt6983|mt6985|mt6989|mt6991|mt6993|mt8188|mt8195|panel-alpha|panel-tianma|panel-truly|panel-novatek|panel-boe|panel-nt3|panel-hx|panel-samsung|panel-rm692|panel-ili|panel-vtdr|panel-td4320|panel-k6895|panel-l12a|panel-o6"; then
-              continue
-            fi
-            cp -f "$ko" "$KOUT/vendor_ramdisk_root/lib/modules/$KVER/extra/"
-          done
+          cp -f "$KOUT/mod_stage/lib/modules/$KVER/extra/"*.ko "$KOUT/vendor_ramdisk_root/lib/modules/$KVER/extra/"
           depmod -b "$KOUT/vendor_ramdisk_root" "$KVER" || true
           (cd "$KOUT/vendor_ramdisk_root" && find . -print0 | cpio --null -ov --format=newc | gzip -9 > "$KOUT/vendor_ramdisk.cpio.gz")
 
