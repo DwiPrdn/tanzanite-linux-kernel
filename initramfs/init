@@ -27,7 +27,8 @@ if [ -d "/lib/modules/${KVER}" ]; then
         clk_common clk_mt6789 clk_mt6789_bus clk_mt6789_i2c clk_mt6789_impen \
         clk_mt6789_mmsys clk_mt6789_disp_dsc clk_mt6789_mfgcfg clk_mt6789_audiosys \
         clk_mt6789_img clk_mt6789_cam clk_mt6789_vcodec \
-        mtk_scpsys mtk_scpsys_mt6789 mtk_dvfsrc \
+        mtk_scpsys mtk_scpsys_mt6789 mtk_dvfsrc mtk_emi mtk_emibus_icc \
+        mtk_dvfsrc_regulator mtk_dvfsrc_devfreq mtk_dvfsrc_start \
         mtk_pmic_wrap mt6397 mt6358_regulator spmi_mtk_pmif regmap_spmi mtk_spmi_pmic \
         i2c_mt65xx \
         blocktag cqhci mtk_mmc_dbg mtk_mmc \
@@ -35,7 +36,7 @@ if [ -d "/lib/modules/${KVER}" ]; then
         hwccf mtk_mminfra_util mtk_mmdvfs mtk_mmdvfs_v3 mtk_mmdvfs_debug \
         mtk_disp_notify drm_dma_helper drm_display_helper \
         mtk_smi mtk_smi_dbg mtk_iommu_util iommu_secure iommu_debug mtk_iommu \
-        mtk_icc_core mmqos_common mmqos_mt6789 \
+        mtk_icc_core mmqos_common mmqos_mt6789 pwm_mtk_disp \
         mtk_cmdq_drv_ext cmdq_platform_mt6789 \
         mtk_mml mtk_sync mtk_panel_ext leds_mtk hqsysfs \
         mediatek_drm_v1 panel_o7_38_0c_0a_dsc_vdo leds_mtk_disp \
