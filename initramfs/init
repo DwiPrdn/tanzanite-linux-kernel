@@ -17,34 +17,36 @@ log() {
 
 log "Booting $(uname -a)"
 
-# Load early-boot kernel modules from /lib/modules via modprobe (resolving dependencies!)
+# Load early-boot kernel modules from /lib/modules in explicit MT6789 dependency order
 KVER="$(uname -r)"
 if [ -d "/lib/modules/${KVER}" ]; then
     log "Loading early MT6789/tanzanite modules from /lib/modules/${KVER}..."
-    # Ordered list matching live tanzanite lsmod dependency chain
     for mod in \
         pinctrl_mtk_v2 pinctrl_mt6789 \
         clk_common clk_mt6789 clk_mt6789_bus clk_mt6789_i2c clk_mt6789_impen \
         clk_mt6789_mmsys clk_mt6789_disp_dsc clk_mt6789_mfgcfg clk_mt6789_audiosys \
+        clk_mt6789_img clk_mt6789_cam clk_mt6789_vcodec \
         mtk_scpsys mtk_scpsys_mt6789 mtk_dvfsrc \
         mtk_pmic_wrap mt6397 mt6358_regulator spmi_mtk_pmif regmap_spmi mtk_spmi_pmic \
-        cqhci mtk_mmc_autok mtk_mmc \
+        i2c_mt65xx \
+        blocktag cqhci mtk_mmc_dbg mtk_mmc \
         phy_generic phy_mtk_tphy musb_hdrc musb_main musb_boost extcon_mtk_usb \
-        mtk_smi mtk_iommu mtk_icc_core mmqos_common mtk_cmdq_drv_ext cmdq_platform_mt6789 \
-        mtk_mml mtk_sync mtk_panel_ext leds_mtk hqsysfs mediatek_drm_v1 mediatek_drm \
-        panel_o7_38_0c_0a_dsc_vdo leds_mtk_disp \
+        hwccf mtk_mminfra_util mtk_mmdvfs mtk_mmdvfs_v3 mtk_mmdvfs_debug \
+        mtk_disp_notify drm_dma_helper drm_display_helper \
+        mtk_smi mtk_smi_dbg mtk_iommu_util iommu_secure iommu_debug mtk_iommu \
+        mtk_icc_core mmqos_common mmqos_mt6789 \
+        mtk_cmdq_drv_ext cmdq_platform_mt6789 \
+        mtk_mml mtk_sync mtk_panel_ext leds_mtk hqsysfs \
+        mediatek_drm_v1 panel_o7_38_0c_0a_dsc_vdo leds_mtk_disp \
         xiaomi lct_tp switch_class ft3519t; do
         modprobe "$mod" 2>/dev/null || true
     done
-
-    # Fallback scan for any renamed/variant platform, mmc, usb, display, or touch modules
-    for pat in "*clk*mt6789*" "*pinctrl*mt6789*" "*pmic*" "*mt6358*" "*mt6397*" "*mmc*" "*cqhci*" "*tphy*" "*musb*" "*mtu3*" "*mediatek*drm*" "*panel*o7*" "*ft3519*"; do
-        for ko in $(find "/lib/modules/${KVER}" -name "${pat}.ko" 2>/dev/null); do
-            mname="$(basename "$ko" .ko)"
-            modprobe "$mname" 2>/dev/null || insmod "$ko" 2>/dev/null || true
-        done
-    done
 fi
+
+# Switch MTK USB role to peripheral (device) so PHY powers on without needing TCPC!
+for r in /sys/class/usb_role/*/role; do
+    [ -e "$r" ] && echo "device" > "$r" 2>/dev/null || true
+done
 
 # Wait briefly for MicroSD / block devices to settle
 log "Waiting for MicroSD (/dev/mmcblk0p2)..."
@@ -85,6 +87,9 @@ fi
 
 # Setup USB RNDIS network gadget (10.15.19.82) for instant PC debug / telnet
 setup_usb_rndis() {
+    for r in /sys/class/usb_role/*/role; do
+        [ -e "$r" ] && echo "device" > "$r" 2>/dev/null || true
+    done
     G=/sys/kernel/config/usb_gadget/g1
     mkdir -p "$G" 2>/dev/null || return 1
     echo 0x18d1 > "$G/idVendor"

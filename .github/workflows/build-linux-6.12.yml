@@ -183,9 +183,11 @@ jobs:
           INC_FLAGS="-I$KOUT/dtbs -I$DMOD/include -I$DMOD/arch/arm64/boot/dts -I$DMOD/arch/arm64/boot/dts/mediatek -I$KSRC/scripts/dtc/include-prefixes -I$KSRC/include -I$KSRC/arch/arm64/boot/dts -I$KSRC/arch/arm64/boot/dts/mediatek"
 
           # Preprocess & compile base mt6789.dts with -@ (symbols intact so lk can overlay stock dtbo_b!)
+          # Append disabled /pe4 node so HyperOS 2 (5.10) stock dtbo_b's __fixups__ 'pe4' symbol resolves cleanly!
           clang -E -nostdinc -undef -D__DTS__ -x assembler-with-cpp $INC_FLAGS \
             -o "$KOUT/dtbs/mt6789.dts.pp" \
             "$DMOD/arch/arm64/boot/dts/mediatek/mt6789.dts"
+          printf '\n/ { pe4: pe4 { status = "disabled"; }; };\n' >> "$KOUT/dtbs/mt6789.dts.pp"
           dtc -@ -I dts -O dtb -Wno-unit_address_vs_reg -Wno-simple_bus_reg -Wno-avoid_unnecessary_addr_size -Wno-alias_paths -Wno-graph_child_address -Wno-graph_port -Wno-unique_unit_address \
             -o "$KOUT/dtbs/mt6789.dtb" "$KOUT/dtbs/mt6789.dts.pp"
 
@@ -311,7 +313,7 @@ jobs:
             --tags_offset 0x07c80000 \
             --dtb_offset 0x07c80000 \
             --dtb "$KOUT/dtbs/mt6789-dttable.img" \
-            --vendor_cmdline "bootopt=64S3,32N2,64N2 console=tty0 loglevel=8 earlycon=uart8250,mmio32,0x11002000" \
+            --vendor_cmdline "bootopt=64S3,32N2,64N2 console=tty0 loglevel=8" \
             --vendor_ramdisk "$KOUT/vendor_ramdisk.cpio.gz" \
             --vendor_boot "$KOUT/dist/vendor_boot_b.img"
 
