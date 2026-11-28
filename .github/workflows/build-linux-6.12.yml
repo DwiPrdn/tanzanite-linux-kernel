@@ -74,10 +74,14 @@ jobs:
               src/kernel_device_modules-6.12/drivers/gpu/drm/mediatek/mediatek_v2/v1/mi_disp/mi_panel_ext.h
           fi
 
-          # 3. Stub missing Xiaomi proprietary IPI_OUT_TP_PS SCP proximity notify in FT3519T touchscreen driver
+          # 3. Stub missing Xiaomi proprietary IPI_OUT_TP_PS SCP proximity notify & fw_sample.i in FT3519T touchscreen driver
           if [ -f src/kernel_device_modules-6.12/drivers/input/touchscreen/FT3519T/focaltech_core.c ]; then
             sed -i 's|mtk_ipi_send(&scp_ipidev, IPI_OUT_TP_PS|/* Linux dualboot: skip proprietary SCP prox IPI */ (void)tp_ps_data; // mtk_ipi_send(\&scp_ipidev, IPI_OUT_TP_PS|g' \
               src/kernel_device_modules-6.12/drivers/input/touchscreen/FT3519T/focaltech_core.c
+          fi
+          mkdir -p src/kernel_device_modules-6.12/drivers/input/touchscreen/FT3519T/include/firmware
+          if [ ! -f src/kernel_device_modules-6.12/drivers/input/touchscreen/FT3519T/include/firmware/fw_sample.i ]; then
+            echo "0x00" > src/kernel_device_modules-6.12/drivers/input/touchscreen/FT3519T/include/firmware/fw_sample.i
           fi
 
       - name: Configure Linux 6.12.30 (GKI + MGK + Tanzanite Linux/Halium fragment)
@@ -215,9 +219,10 @@ jobs:
           KVER=$(cat "$KOUT/include/config/kernel.release")
           echo "Kernel release: $KVER"
 
-          # Install core modules
+          # Install core modules (must pass LLVM=1 STRIP=llvm-strip so host x86_64 strip isn't called on ARM64 .ko!)
           mkdir -p "$KOUT/mod_stage"
-          make -C "$KSRC" O="$KOUT" ARCH=arm64 INSTALL_MOD_PATH="$KOUT/mod_stage" INSTALL_MOD_STRIP=1 modules_install
+          make -C "$KSRC" O="$KOUT" ARCH=arm64 LLVM=1 STRIP=llvm-strip INSTALL_MOD_PATH="$KOUT/mod_stage" INSTALL_MOD_STRIP=1 modules_install
+          rm -f "$KOUT/mod_stage/lib/modules/$KVER/build" "$KOUT/mod_stage/lib/modules/$KVER/source"
 
           # Copy built tanzanite MTK DDK modules into extra/
           mkdir -p "$KOUT/mod_stage/lib/modules/$KVER/extra"
@@ -228,9 +233,9 @@ jobs:
           # Archive full modules tarball for MicroSD /lib/modules
           tar -czf "$KOUT/modules-${KVER}.tar.gz" -C "$KOUT/mod_stage" lib/modules
 
-          # Fetch static ARM64 busybox from Ubuntu noble arm64 archive
+          # Fetch static ARM64 busybox from Ubuntu noble arm64 main archive
           mkdir -p "$KOUT/bb_tmp" "$KOUT/initramfs_root"/{bin,sbin,etc,proc,sys,dev,run,newroot,usr/bin,usr/sbin,lib/modules}
-          BB_PKG=$(curl -s http://ports.ubuntu.com/ubuntu-ports/dists/noble/universe/binary-arm64/Packages.gz | zcat | awk '/^Package: busybox-static$/{f=1} f && /^Filename:/{print $2; exit}')
+          BB_PKG=$(curl -fsSL http://ports.ubuntu.com/ubuntu-ports/dists/noble/main/binary-arm64/Packages.gz | zcat | awk '/^Package: busybox-static$/{f=1} f && /^Filename:/{print $2; exit}')
           echo "Downloading busybox-static arm64: $BB_PKG"
           curl -fSL "http://ports.ubuntu.com/ubuntu-ports/${BB_PKG}" -o "$KOUT/bb_tmp/busybox.deb"
           dpkg-deb -x "$KOUT/bb_tmp/busybox.deb" "$KOUT/bb_tmp/ext"
