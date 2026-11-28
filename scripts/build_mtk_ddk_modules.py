@@ -126,6 +126,7 @@ SEED_MODULES = [
     "nvmem_mtk-devinfo",
     "nvmem-mt635x-efuse",
     "ccci_util_lib",
+    "mtk-btcvsd",
     "snd-soc-mt6789-afe",
     "snd-soc-mt6366",
     "snd-soc-sipa",

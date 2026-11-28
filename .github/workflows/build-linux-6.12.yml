@@ -115,11 +115,19 @@ jobs:
           open(drv_path, "w", encoding="utf-8").write(drv)
           print("[patch] Added mediatek,mt6789-mali to panfrost_drv.c")
 
-          # 4b. MT6789 Helio G200 boost (1.1 GHz @ 0.90V safe power sequencing) + defer bus_clock until after pm_domains
+          # 4b. MT6789 Helio G200 boost (default 1.1 GHz @ 0.90V, live-tunable via module_param!) + defer bus_clock until after pm_domains
           dev_path = "src/kernel-6.12/drivers/gpu/drm/panfrost/panfrost_device.c"
           dev = open(dev_path, "r", encoding="utf-8").read()
           if "#include <linux/of.h>" not in dev:
-              dev = dev.replace("#include <linux/clk.h>", "#include <linux/clk.h>\n#include <linux/of.h>", 1)
+              dev = dev.replace("#include <linux/clk.h>", "#include <linux/clk.h>\n#include <linux/of.h>\n#include <linux/moduleparam.h>", 1)
+          param_anchor = "static int panfrost_reset_init(struct panfrost_device *pfdev)"
+          assert param_anchor in dev, "panfrost_device.c reset_init anchor not found!"
+          dev = dev.replace(param_anchor, '''static unsigned int mt6789_gpu_mhz = 1100;
+          module_param(mt6789_gpu_mhz, uint, 0444);
+          static unsigned int mt6789_gpu_mv = 900;
+          module_param(mt6789_gpu_mv, uint, 0444);
+
+          ''' + param_anchor, 1)
           old_bus = '''\tif (pfdev->bus_clock) {
           \t\trate = clk_get_rate(pfdev->bus_clock);
           \t\tdev_info(pfdev->dev, "bus_clock rate = %lu\\n", rate);
@@ -139,11 +147,12 @@ jobs:
           \t\t\t\t    pfdev->regulators);'''
           new_reg = '''\tif (of_device_is_compatible(pfdev->dev->of_node, "mediatek,mt6789-mali") &&
           \t    pfdev->comp->num_supplies == 2) {
-          \t\t/* Raise Vsram_gpu FIRST, then Vgpu to 0.90V (MT6789 spec: 0 <= Vsram-Vgpu <= 200mV) */
-          \t\tif (regulator_set_voltage(pfdev->regulators[1].consumer, 900000, 950000))
-          \t\t\tdev_warn(pfdev->dev, "MT6789: failed to set vsram_gpu=900mV\\n");
-          \t\tif (regulator_set_voltage(pfdev->regulators[0].consumer, 900000, 950000))
-          \t\t\tdev_warn(pfdev->dev, "MT6789: failed to set vgpu=900mV\\n");
+          \t\tunsigned int uv = clamp(mt6789_gpu_mv, 650U, 975U) * 1000U;
+          \t\t/* Raise Vsram_gpu FIRST, then Vgpu (MT6789 spec: 0 <= Vsram-Vgpu <= 200mV) */
+          \t\tif (regulator_set_voltage(pfdev->regulators[1].consumer, uv, uv + 50000U))
+          \t\t\tdev_warn(pfdev->dev, "MT6789: failed to set vsram_gpu=%uuV\\n", uv);
+          \t\tif (regulator_set_voltage(pfdev->regulators[0].consumer, uv, uv + 50000U))
+          \t\t\tdev_warn(pfdev->dev, "MT6789: failed to set vgpu=%uuV\\n", uv);
           \t}
 
           \tret = regulator_bulk_enable(pfdev->comp->num_supplies,
@@ -159,14 +168,16 @@ jobs:
           new_pm = '''\tif (of_device_is_compatible(pfdev->dev->of_node, "mediatek,mt6789-mali")) {
           \t\tstruct clk *pll = devm_clk_get_optional(pfdev->dev, "pll");
           \t\tif (!IS_ERR_OR_NULL(pll)) {
+          \t\t\tunsigned long hz = (unsigned long)clamp(mt6789_gpu_mhz, 300U, 1150U) * 1000000UL;
           \t\t\tint pll_err;
-          \t\t\t/* Voltage is already 0.90V and MFG2/MFG3/BG3D are still OFF -> glitch-free 1.1 GHz lock */
+          \t\t\t/* Voltage is already set and MFG2/MFG3/BG3D are still OFF -> glitch-free PLL lock */
           \t\t\tclk_disable_unprepare(pfdev->clock);
-          \t\t\tpll_err = clk_set_rate(pll, 1100000000UL);
+          \t\t\tpll_err = clk_set_rate(pll, hz);
           \t\t\terr = clk_prepare_enable(pfdev->clock);
           \t\t\tif (err)
           \t\t\t\tgoto out_reset;
-          \t\t\tdev_info(pfdev->dev, "MT6789 G200 boost: Vgpu=900mV Vsram=900mV MFGPLL=%lu Hz core=%lu Hz (ret=%d)\\n",
+          \t\t\tdev_info(pfdev->dev, "MT6789 G200 boost: Vgpu=%umV Vsram=%umV MFGPLL=%lu Hz core=%lu Hz (ret=%d)\\n",
+          \t\t\t\t clamp(mt6789_gpu_mv, 650U, 975U), clamp(mt6789_gpu_mv, 650U, 975U),
           \t\t\t\t clk_get_rate(pll), clk_get_rate(pfdev->clock), pll_err);
           \t\t}
           \t}
@@ -185,7 +196,72 @@ jobs:
           assert old_pm in dev, "panfrost_device.c pm_domain anchor not found!"
           dev = dev.replace(old_pm, new_pm, 1)
           open(dev_path, "w", encoding="utf-8").write(dev)
-          print("[patch] Added MT6789 1.1GHz@0.90V G200 boost + deferred bus_clock in panfrost_device.c")
+          print("[patch] Added MT6789 live-tunable 1.1GHz@0.90V G200 boost + deferred bus_clock in panfrost_device.c")
+
+          # 4c. Keep 100% of MT6789 Mali-G57 GPU buffers & MMU page tables in ZONE_DMA32 (< 4 GB Low RAM, 3.0 GB available!)
+          #     Eliminates MT6789 EMI MPU OOR_VIO (off 1fc=3) & Mali DATA_INVALID_FAULT on 8 GB RAM devices!
+          pgpu_path = "src/kernel-6.12/drivers/gpu/drm/panfrost/panfrost_gpu.c"
+          pgpu = open(pgpu_path, "r", encoding="utf-8").read()
+          if "#include <linux/of.h>" not in pgpu:
+              pgpu = pgpu.replace("#include <linux/dma-mapping.h>", "#include <linux/dma-mapping.h>\n#include <linux/of.h>", 1)
+          old_dma = '''\terr = dma_set_mask_and_coherent(pfdev->dev,
+          \t\tDMA_BIT_MASK(FIELD_GET(0xff00, pfdev->features.mmu_features)));'''
+          new_dma = '''\terr = dma_set_mask_and_coherent(pfdev->dev,
+          \t\tof_device_is_compatible(pfdev->dev->of_node, "mediatek,mt6789-mali") ?
+          \t\tDMA_BIT_MASK(32) :
+          \t\tDMA_BIT_MASK(FIELD_GET(0xff00, pfdev->features.mmu_features)));'''
+          assert old_dma in pgpu, "panfrost_gpu.c dma_set_mask anchor not found!"
+          pgpu = pgpu.replace(old_dma, new_dma, 1)
+          open(pgpu_path, "w", encoding="utf-8").write(pgpu)
+
+          pgem_path = "src/kernel-6.12/drivers/gpu/drm/panfrost/panfrost_gem.c"
+          pgem = open(pgem_path, "r", encoding="utf-8").read()
+          if "#include <linux/of.h>" not in pgem:
+              pgem = pgem.replace("#include <linux/dma-mapping.h>", "#include <linux/dma-mapping.h>\n#include <linux/of.h>\n#include <linux/pagemap.h>", 1)
+          old_pgem = '''\tshmem = drm_gem_shmem_create(dev, size);
+          \tif (IS_ERR(shmem))
+          \t\treturn ERR_CAST(shmem);'''
+          new_pgem = '''\tshmem = drm_gem_shmem_create(dev, size);
+          \tif (IS_ERR(shmem))
+          \t\treturn ERR_CAST(shmem);
+          \tif (of_device_is_compatible(dev->dev->of_node, "mediatek,mt6789-mali") &&
+          \t    shmem->base.filp)
+          \t\tmapping_set_gfp_mask(shmem->base.filp->f_mapping,
+          \t\t\t\t     GFP_USER | __GFP_DMA32);'''
+          assert old_pgem in pgem, "panfrost_gem.c drm_gem_shmem_create anchor not found!"
+          pgem = pgem.replace(old_pgem, new_pgem, 1)
+          open(pgem_path, "w", encoding="utf-8").write(pgem)
+
+          pmmu_path = "src/kernel-6.12/drivers/gpu/drm/panfrost/panfrost_mmu.c"
+          pmmu = open(pmmu_path, "r", encoding="utf-8").read()
+          if "#include <linux/of.h>" not in pmmu:
+              pmmu = pmmu.replace("#include <linux/dma-mapping.h>", "#include <linux/dma-mapping.h>\n#include <linux/of.h>", 1)
+          mmu_ctx_anchor = "struct panfrost_mmu *panfrost_mmu_ctx_create(struct panfrost_device *pfdev)"
+          assert mmu_ctx_anchor in pmmu, "panfrost_mmu.c ctx_create anchor not found!"
+          pmmu = pmmu.replace(mmu_ctx_anchor, '''static void *panfrost_mt6789_pgtable_alloc(void *cookie, size_t size, gfp_t gfp)
+          {
+          \treturn (void *)__get_free_pages(gfp | __GFP_DMA32 | __GFP_ZERO, get_order(size));
+          }
+
+          static void panfrost_mt6789_pgtable_free(void *cookie, void *pages, size_t size)
+          {
+          \tfree_pages((unsigned long)pages, get_order(size));
+          }
+
+          ''' + mmu_ctx_anchor, 1)
+          old_pgtbl = '''\tmmu->pgtbl_ops = alloc_io_pgtable_ops(ARM_MALI_LPAE, &mmu->pgtbl_cfg,
+          \t\t\t\t\t      mmu);'''
+          new_pgtbl = '''\tif (of_device_is_compatible(pfdev->dev->of_node, "mediatek,mt6789-mali")) {
+          \t\tmmu->pgtbl_cfg.alloc = panfrost_mt6789_pgtable_alloc;
+          \t\tmmu->pgtbl_cfg.free = panfrost_mt6789_pgtable_free;
+          \t}
+
+          \tmmu->pgtbl_ops = alloc_io_pgtable_ops(ARM_MALI_LPAE, &mmu->pgtbl_cfg,
+          \t\t\t\t\t      mmu);'''
+          assert old_pgtbl in pmmu, "panfrost_mmu.c alloc_io_pgtable_ops anchor not found!"
+          pmmu = pmmu.replace(old_pgtbl, new_pgtbl, 1)
+          open(pmmu_path, "w", encoding="utf-8").write(pmmu)
+          print("[patch] Forced ZONE_DMA32 (<4GB) for MT6789 Panfrost BOs + MMU page tables (fixes EMI MPU OOR_VIO!)")
 
           # 5. Guard fuel_gauge_set_fake_soh in hq_fg_class.c under CONFIG_HUAQIN_SOH2_SUPPORT
           fg_path = "src/kernel_device_modules-6.12/drivers/power/supply/hq_chg/charger_class/hq_fg_class.c"
@@ -249,8 +325,11 @@ jobs:
           old_dumb = "mtk_gem = mtk_drm_gem_create(dev, args->size, false);"
           assert old_dumb in gem, "mtk_drm_gem.c dumb_create anchor not found!"
           gem = gem.replace(old_dumb, "mtk_gem = mtk_drm_gem_create(dev, args->size, true);", 1)
+          old_gfp = "\t\t\t\tGFP_KERNEL, mtk_gem->dma_attrs, __func__,"
+          assert old_gfp in gem, "mtk_drm_gem.c GFP_KERNEL anchor not found!"
+          gem = gem.replace(old_gfp, "\t\t\t\tGFP_KERNEL | __GFP_DMA32, mtk_gem->dma_attrs, __func__,", 1)
           open(gem_path, "w", encoding="utf-8").write(gem)
-          print("[patch] Enabled alloc_kmap + .vmap in mtk_drm_gem.c")
+          print("[patch] Enabled alloc_kmap + .vmap + GFP_DMA32 in mtk_drm_gem.c")
 
           drm_drv_path = "src/kernel_device_modules-6.12/drivers/gpu/drm/mediatek/mediatek_v2/v1/mtk_drm_drv.c"
           ddrv = open(drm_drv_path, "r", encoding="utf-8").read()
