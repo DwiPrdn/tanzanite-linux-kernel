@@ -11,6 +11,10 @@ on:
         options: ["true", "false"]
   push:
     branches: ["main"]
+    paths:
+      - "configs/**"
+      - "initramfs/**"
+      - ".github/workflows/build-linux-6.12.yml"
 
 jobs:
   build-kernel:
@@ -111,7 +115,14 @@ jobs:
             olddefconfig
 
           echo "=== Key configured options ==="
-          grep -E "^CONFIG_(LOCALVERSION|DRM_PANEL_O7|TOUCHSCREEN_FT3519T|DEVICE_MODULES_MMC_MTK|PINCTRL_MT6789|COMMON_CLK_MT6789|DEVICE_MODULES_DRM_MEDIATEK|USB_CONFIGFS_RNDIS|VT=|FRAMEBUFFER_CONSOLE|PSTORE_RAM|SYSVIPC|DEVTMPFS)=" ../../out/.config || true
+          grep -E "^CONFIG_(LOCALVERSION|DRM_PANEL_O7_38_0C_0A_DSC_VDO|TOUCHSCREEN_FT3519T|DEVICE_MODULES_MMC_MTK|PINCTRL_MT6789|COMMON_CLK_MT6789|DEVICE_MODULES_DRM_MEDIATEK|USB_MTK_HDRC|DEVICE_MODULES_PHY_MTK_TPHY|USB_CONFIGFS_RNDIS|VT|FRAMEBUFFER_CONSOLE|PSTORE_RAM|SYSVIPC|DEVTMPFS|DEBUG_INFO_NONE|DEBUG_INFO_BTF|LTO_NONE)=" ../../out/.config || true
+          if grep -q "^CONFIG_DEBUG_INFO_BTF=y" ../../out/.config; then
+            echo "ERROR: CONFIG_DEBUG_INFO_BTF is still enabled!" >&2
+            exit 1
+          fi
+          if ! grep -q "^CONFIG_DRM_PANEL_O7_38_0C_0A_DSC_VDO=m" ../../out/.config; then
+            echo "WARNING: CONFIG_DRM_PANEL_O7_38_0C_0A_DSC_VDO is not =m!" >&2
+          fi
 
       - name: Build core kernel (Image.gz + vmlinux + built-in modules)
         run: |
@@ -139,6 +150,7 @@ jobs:
             DEVICE_MODULES_REL_DIR=../kernel_device_modules-6.12 \
             DEVICE_MODULES_PATH="$DMOD" \
             DEVCIE_MODULES_INCLUDE="-I$DMOD/include -I$DMOD/include/uapi" \
+            DEVICE_MODULES_INCLUDE="-I$DMOD/include -I$DMOD/include/uapi" \
             KCFLAGS="-Wno-error -I$DMOD/include -I$DMOD/include/uapi" \
             modules 2>&1 | tee "$KOUT/device_modules_build.log"
           MOD_RC=${PIPESTATUS[0]}
@@ -228,8 +240,13 @@ jobs:
           # Pack generic Linux initramfs for boot_b.img
           (cd "$KOUT/initramfs_root" && find . -print0 | cpio --null -ov --format=newc | gzip -9 > "$KOUT/initramfs.cpio.gz")
 
-          # Pack early-boot MT6789/tanzanite modules ramdisk for vendor_boot_b.img (filter out other SoCs/panels to stay well under 64 MiB)
+          # Pack early-boot core + MT6789/tanzanite modules ramdisk for vendor_boot_b.img (filter out other SoCs/panels to stay well under 64 MiB)
           mkdir -p "$KOUT/vendor_ramdisk_root/lib/modules/$KVER/extra"
+          cp -f "$KOUT/mod_stage/lib/modules/$KVER"/modules.builtin* "$KOUT/vendor_ramdisk_root/lib/modules/$KVER/" 2>/dev/null || true
+          cp -f "$KOUT/mod_stage/lib/modules/$KVER"/modules.order "$KOUT/vendor_ramdisk_root/lib/modules/$KVER/" 2>/dev/null || true
+          if [ -d "$KOUT/mod_stage/lib/modules/$KVER/kernel" ]; then
+            cp -a "$KOUT/mod_stage/lib/modules/$KVER/kernel" "$KOUT/vendor_ramdisk_root/lib/modules/$KVER/"
+          fi
           for ko in "$KOUT/mod_stage/lib/modules/$KVER/extra/"*.ko; do
             [ -f "$ko" ] || continue
             bn=$(basename "$ko")
@@ -239,19 +256,20 @@ jobs:
             cp -f "$ko" "$KOUT/vendor_ramdisk_root/lib/modules/$KVER/extra/"
           done
           depmod -b "$KOUT/vendor_ramdisk_root" "$KVER" || true
-          (cd "$KOUT/vendor_ramdisk_root" && find . -print0 | cpio --null -ov --format=newc | lz4 -l -12 --favor-decSpeed > "$KOUT/vendor_ramdisk.cpio.lz4")
+          (cd "$KOUT/vendor_ramdisk_root" && find . -print0 | cpio --null -ov --format=newc | gzip -9 > "$KOUT/vendor_ramdisk.cpio.gz")
 
-          ls -lh "$KOUT/initramfs.cpio.gz" "$KOUT/vendor_ramdisk.cpio.lz4"
+          ls -lh "$KOUT/initramfs.cpio.gz" "$KOUT/vendor_ramdisk.cpio.gz"
 
       - name: Pack boot_b.img and vendor_boot_b.img (exact tanzanite Header v4)
         run: |
           set -e
           KOUT=$(realpath out)
-          mkdir -p "$KOUT/dist"
+          mkdir -p "$KOUT/dist" "$KOUT/gki"
+          touch "$KOUT/gki/__init__.py"
 
-          # Download AOSP mkbootimg.py (supports Header v4 + vendor_boot v4)
+          # Download AOSP mkbootimg.py + gki/generate_gki_certificate.py (supports Header v4 + vendor_boot v4)
           curl -fSL https://android.googlesource.com/platform/system/tools/mkbootimg/+/refs/heads/main/mkbootimg.py?format=TEXT | base64 -d > "$KOUT/mkbootimg.py"
-          curl -fSL https://android.googlesource.com/platform/system/tools/mkbootimg/+/refs/heads/main/gki/generate_gki_certificate.py?format=TEXT | base64 -d > "$KOUT/generate_gki_certificate.py" || true
+          curl -fSL https://android.googlesource.com/platform/system/tools/mkbootimg/+/refs/heads/main/gki/generate_gki_certificate.py?format=TEXT | base64 -d > "$KOUT/gki/generate_gki_certificate.py"
           chmod +x "$KOUT/mkbootimg.py"
 
           # boot_b.img (v4, matching tanzanite boot_a: os=16.0.0 patch=2026-02)
@@ -275,7 +293,7 @@ jobs:
             --dtb_offset 0x07c80000 \
             --dtb "$KOUT/dtbs/tanzanite-merged.dtb" \
             --vendor_cmdline "bootopt=64S3,32N2,64N2 console=tty0 loglevel=8 earlycon=uart8250,mmio32,0x11002000" \
-            --vendor_ramdisk "$KOUT/vendor_ramdisk.cpio.lz4" \
+            --vendor_ramdisk "$KOUT/vendor_ramdisk.cpio.gz" \
             --vendor_boot "$KOUT/dist/vendor_boot_b.img"
 
           cp "$KOUT/arch/arm64/boot/Image.gz" "$KOUT/dist/"

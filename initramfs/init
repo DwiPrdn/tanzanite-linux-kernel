@@ -17,21 +17,31 @@ log() {
 
 log "Booting $(uname -a)"
 
-# Load early-boot kernel modules from /lib/modules if present
+# Load early-boot kernel modules from /lib/modules via modprobe (resolving dependencies!)
 KVER="$(uname -r)"
 if [ -d "/lib/modules/${KVER}" ]; then
-    log "Loading early modules from /lib/modules/${KVER}..."
-    if [ -f "/lib/modules/${KVER}/modules.load.early" ]; then
-        while IFS= read -r mod; do
-            [ -z "$mod" ] && continue
-            case "$mod" in \#*) continue ;; esac
-            modprobe "$mod" 2>/dev/null || insmod "/lib/modules/${KVER}/${mod}" 2>/dev/null || true
-        done < "/lib/modules/${KVER}/modules.load.early"
-    fi
-    # Fallback scan for critical platform/mmc/usb/display modules
-    for pat in "*clk*mt6789*" "*pinctrl*mt6789*" "*mtk-pm*" "*mt6358*" "*mt6366*" "*mt6359*" "*spmi*" "*mmc*" "*phy*tphy*" "*mtu3*" "*musb*" "*mediatek*drm*" "*panel*o7*" "*ft3519*"; do
+    log "Loading early MT6789/tanzanite modules from /lib/modules/${KVER}..."
+    # Ordered list matching live tanzanite lsmod dependency chain
+    for mod in \
+        pinctrl_mtk_v2 pinctrl_mt6789 \
+        clk_common clk_mt6789 clk_mt6789_bus clk_mt6789_i2c clk_mt6789_impen \
+        clk_mt6789_mmsys clk_mt6789_disp_dsc clk_mt6789_mfgcfg clk_mt6789_audiosys \
+        mtk_scpsys mtk_scpsys_mt6789 mtk_dvfsrc \
+        mtk_pmic_wrap mt6397 mt6358_regulator spmi_mtk_pmif regmap_spmi mtk_spmi_pmic \
+        cqhci mtk_mmc_autok mtk_mmc \
+        phy_generic phy_mtk_tphy musb_hdrc musb_main musb_boost extcon_mtk_usb \
+        mtk_smi mtk_iommu mtk_icc_core mmqos_common mtk_cmdq_drv_ext cmdq_platform_mt6789 \
+        mtk_mml mtk_sync mtk_panel_ext leds_mtk hqsysfs mediatek_drm \
+        panel_o7_38_0c_0a_dsc_vdo leds_mtk_disp \
+        xiaomi lct_tp switch_class ft3519t; do
+        modprobe "$mod" 2>/dev/null || true
+    done
+
+    # Fallback scan for any renamed/variant platform, mmc, usb, display, or touch modules
+    for pat in "*clk*mt6789*" "*pinctrl*mt6789*" "*pmic*" "*mt6358*" "*mt6397*" "*mmc*" "*cqhci*" "*tphy*" "*musb*" "*mtu3*" "*mediatek*drm*" "*panel*o7*" "*ft3519*"; do
         for ko in $(find "/lib/modules/${KVER}" -name "${pat}.ko" 2>/dev/null); do
-            insmod "$ko" 2>/dev/null || true
+            mname="$(basename "$ko" .ko)"
+            modprobe "$mname" 2>/dev/null || insmod "$ko" 2>/dev/null || true
         done
     done
 fi
@@ -39,7 +49,7 @@ fi
 # Wait briefly for MicroSD / block devices to settle
 log "Waiting for MicroSD (/dev/mmcblk0p2)..."
 ROOT_DEV=""
-for i in 1 2 3 4 5 6 7 8 9 10; do
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
     if [ -b /dev/mmcblk0p2 ]; then
         ROOT_DEV="/dev/mmcblk0p2"
         break
@@ -73,7 +83,7 @@ else
     log "No MicroSD ext4 rootfs (/dev/mmcblk0p2) detected -> entering USB RNDIS rescue shell!"
 fi
 
-# Setup USB RNDIS network gadget (10.15.19.82) for instant PC debug / SSH / telnet
+# Setup USB RNDIS network gadget (10.15.19.82) for instant PC debug / telnet
 setup_usb_rndis() {
     G=/sys/kernel/config/usb_gadget/g1
     mkdir -p "$G" 2>/dev/null || return 1
