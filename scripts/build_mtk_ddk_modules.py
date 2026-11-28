@@ -416,9 +416,13 @@ def resolve_includes(target: dict, collector: BazelCollector, ksrc: str, dmod: s
         os.path.join(dmod, "drivers/misc/mediatek/include"),
         os.path.join(dmod, "drivers/misc/mediatek/include/mt-plat"),
         os.path.join(dmod, "drivers/misc/mediatek/scp/include"),
+        os.path.join(dmod, "drivers/misc/mediatek/scp/rv"),
+        os.path.join(dmod, "drivers/misc/mediatek/geniezone/public"),
+        os.path.join(dmod, "drivers/iommu"),
         os.path.join(dmod, "drivers/gpu/drm/mediatek/mediatek_v2"),
         os.path.join(dmod, "drivers/gpu/drm/mediatek/mediatek_v2/v1"),
         os.path.join(dmod, "drivers/gpu/drm/mediatek/mediatek_v2/v1/mi_disp"),
+        os.path.join(ksrc, "drivers/ufs/core"),
     ]:
         if os.path.isdir(common) and common not in inc_dirs:
             inc_dirs.append(common)
@@ -618,6 +622,8 @@ def main():
         temp_symlinks = []
         try:
             kbuild_lines = [
+                # Critical: prepend MTK device_modules headers BEFORE mainline kernel LINUXINCLUDE!
+                f"LINUXINCLUDE := -I{dmod}/include -I{dmod}/include/uapi $(LINUXINCLUDE)",
                 f"ccflags-y += {' '.join(dedup_flags)}",
                 f"subdir-ccflags-y += {' '.join(dedup_flags)}",
                 f"obj-m := {mod_stem}.o",
@@ -706,7 +712,7 @@ def main():
 
     # Verify essential boot modules built!
     built_norms = {norm_name(k) for k in succeeded}
-    critical = ["pinctrl_mt6789", "clk_mt6789", "mtk_mmc", "phy_mtk_tphy", "musb_hdrc"]
+    critical = ["pinctrl_mt6789", "clk_mt6789", "mtk_mmc", "phy_mtk_tphy", "musb_hdrc", "mediatek_drm_v1", "panel_o7_38_0c_0a_dsc_vdo", "ft3519t"]
     print("\nCritical boot module status:")
     for c in critical:
         st = "PRESENT" if c in built_norms else "MISSING"

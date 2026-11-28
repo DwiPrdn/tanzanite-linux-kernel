@@ -45,7 +45,8 @@ jobs:
           dtc --version
 
       - name: Restore ccache for fast incremental rebuilds
-        uses: actions/cache@v4
+        id: cache-ccache
+        uses: actions/cache/restore@v4
         with:
           path: ~/.ccache
           key: tanzanite-k612-ccache-${{ hashFiles('configs/**') }}
@@ -71,6 +72,12 @@ jobs:
           if [ -f src/kernel_device_modules-6.12/drivers/gpu/drm/mediatek/mediatek_v2/v1/mi_disp/mi_panel_ext.h ]; then
             sed -i 's|#include "../mtk_panel_ext.h"|#include "../../mtk_panel_ext.h"|g' \
               src/kernel_device_modules-6.12/drivers/gpu/drm/mediatek/mediatek_v2/v1/mi_disp/mi_panel_ext.h
+          fi
+
+          # 3. Stub missing Xiaomi proprietary IPI_OUT_TP_PS SCP proximity notify in FT3519T touchscreen driver
+          if [ -f src/kernel_device_modules-6.12/drivers/input/touchscreen/FT3519T/focaltech_core.c ]; then
+            sed -i 's|mtk_ipi_send(&scp_ipidev, IPI_OUT_TP_PS|/* Linux dualboot: skip proprietary SCP prox IPI */ (void)tp_ps_data; // mtk_ipi_send(\&scp_ipidev, IPI_OUT_TP_PS|g' \
+              src/kernel_device_modules-6.12/drivers/input/touchscreen/FT3519T/focaltech_core.c
           fi
 
       - name: Configure Linux 6.12.30 (GKI + MGK + Tanzanite Linux/Halium fragment)
@@ -120,6 +127,13 @@ jobs:
           ccache -s || true
           ls -lh ../../out/arch/arm64/boot/Image.gz
 
+      - name: Save ccache immediately after core kernel build
+        if: steps.cache-ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.ccache
+          key: tanzanite-k612-ccache-${{ hashFiles('configs/**') }}
+
       - name: Build MTK_kernel_device_modules (MT6789 / tanzanite DDK Bazel -> Kbuild)
         run: |
           set -e
@@ -145,33 +159,53 @@ jobs:
           echo "Built $KO_CNT MTK/tanzanite DDK modules!"
           test "$KO_CNT" -ge 10
 
-      - name: Compile mt6789.dtb + tanzanite.dtbo and merge via fdtoverlay
+      - name: Compile mt6789.dtb + tanzanite.dtbo and pack exact tanzanite dt_table
         run: |
           set -e
           KSRC=$(realpath src/kernel-6.12)
           KOUT=$(realpath out)
           DMOD=$(realpath src/kernel_device_modules-6.12)
-          mkdir -p "$KOUT/dtbs"
+          mkdir -p "$KOUT/dtbs/tanzanite"
 
-          INC_FLAGS="-I$DMOD/include -I$DMOD/arch/arm64/boot/dts -I$DMOD/arch/arm64/boot/dts/mediatek -I$KSRC/scripts/dtc/include-prefixes -I$KSRC/include -I$KSRC/arch/arm64/boot/dts -I$KSRC/arch/arm64/boot/dts/mediatek"
+          # Provide stub tanzanite/cust.dtsi (factory DCT cust.dtsi is already in phone's untouched dtbo_b!)
+          cat > "$KOUT/dtbs/tanzanite/cust.dtsi" <<'EOF'
+          /* Stub cust.dtsi for standalone dtbo build; lk overlays stock dtbo_b onto vendor_boot_b dt_table(mt6789.dtb) */
+          EOF
 
-          # Preprocess & compile base mt6789.dts
+          INC_FLAGS="-I$KOUT/dtbs -I$DMOD/include -I$DMOD/arch/arm64/boot/dts -I$DMOD/arch/arm64/boot/dts/mediatek -I$KSRC/scripts/dtc/include-prefixes -I$KSRC/include -I$KSRC/arch/arm64/boot/dts -I$KSRC/arch/arm64/boot/dts/mediatek"
+
+          # Preprocess & compile base mt6789.dts with -@ (symbols intact so lk can overlay stock dtbo_b!)
           clang -E -nostdinc -undef -D__DTS__ -x assembler-with-cpp $INC_FLAGS \
             -o "$KOUT/dtbs/mt6789.dts.pp" \
             "$DMOD/arch/arm64/boot/dts/mediatek/mt6789.dts"
           dtc -@ -I dts -O dtb -Wno-unit_address_vs_reg -Wno-simple_bus_reg -Wno-avoid_unnecessary_addr_size -Wno-alias_paths -Wno-graph_child_address -Wno-graph_port -Wno-unique_unit_address \
             -o "$KOUT/dtbs/mt6789.dtb" "$KOUT/dtbs/mt6789.dts.pp"
 
-          # Preprocess & compile overlay tanzanite.dts
+          # Preprocess & compile overlay tanzanite.dts + merged DTB (kept as extra artifact)
           clang -E -nostdinc -undef -D__DTS__ -x assembler-with-cpp $INC_FLAGS \
             -o "$KOUT/dtbs/tanzanite.dts.pp" \
             "$DMOD/arch/arm64/boot/dts/mediatek/tanzanite.dts"
           dtc -@ -I dts -O dtb -Wno-unit_address_vs_reg -Wno-simple_bus_reg -Wno-avoid_unnecessary_addr_size -Wno-alias_paths -Wno-graph_child_address -Wno-graph_port -Wno-unique_unit_address \
             -o "$KOUT/dtbs/tanzanite.dtbo" "$KOUT/dtbs/tanzanite.dts.pp"
-
-          # Merge mt6789.dtb + tanzanite.dtbo into single DTB for vendor_boot_b!
           fdtoverlay -i "$KOUT/dtbs/mt6789.dtb" -o "$KOUT/dtbs/tanzanite-merged.dtb" "$KOUT/dtbs/tanzanite.dtbo"
-          ls -lh "$KOUT/dtbs/"*.dtb*
+
+          # Wrap mt6789.dtb in exact Android dt_table container (magic 0xd7b7ab1e, page=2048, id=0, rev=0)
+          # matching stock tanzanite vendor_boot_a so MediaTek lk loads it and overlays untouched stock dtbo_b!
+          python3 - <<'PY'
+          import os, struct
+          out_dir = os.path.realpath("out/dtbs")
+          for src_name, dst_name in [("mt6789.dtb", "mt6789-dttable.img"), ("tanzanite-merged.dtb", "tanzanite-merged-dttable.img")]:
+              blob = open(os.path.join(out_dir, src_name), "rb").read()
+              hdr_sz = 32
+              entry_sz = 32
+              dt_off = hdr_sz + entry_sz
+              total_sz = dt_off + len(blob)
+              hdr = struct.pack(">8I", 0xd7b7ab1e, total_sz, hdr_sz, entry_sz, 1, hdr_sz, 2048, 0)
+              ent = struct.pack(">8I", len(blob), dt_off, 0, 0, 0, 0, 0, 0)
+              open(os.path.join(out_dir, dst_name), "wb").write(hdr + ent + blob)
+              print(f"Packed {dst_name}: {total_sz} bytes (inner FDT {len(blob)} bytes, magic 0xd7b7ab1e)")
+          PY
+          ls -lh "$KOUT/dtbs/"*.dtb* "$KOUT/dtbs/"*-dttable.img
 
       - name: Stage modules & build BusyBox ARM64 Linux initramfs
         run: |
@@ -265,13 +299,13 @@ jobs:
             --ramdisk_offset 0x26f00000 \
             --tags_offset 0x07c80000 \
             --dtb_offset 0x07c80000 \
-            --dtb "$KOUT/dtbs/tanzanite-merged.dtb" \
+            --dtb "$KOUT/dtbs/mt6789-dttable.img" \
             --vendor_cmdline "bootopt=64S3,32N2,64N2 console=tty0 loglevel=8 earlycon=uart8250,mmio32,0x11002000" \
             --vendor_ramdisk "$KOUT/vendor_ramdisk.cpio.gz" \
             --vendor_boot "$KOUT/dist/vendor_boot_b.img"
 
           cp "$KOUT/arch/arm64/boot/Image.gz" "$KOUT/dist/"
-          cp "$KOUT/dtbs/tanzanite-merged.dtb" "$KOUT/dtbs/mt6789.dtb" "$KOUT/dtbs/tanzanite.dtbo" "$KOUT/dist/"
+          cp "$KOUT/dtbs/mt6789-dttable.img" "$KOUT/dtbs/tanzanite-merged-dttable.img" "$KOUT/dtbs/tanzanite-merged.dtb" "$KOUT/dtbs/mt6789.dtb" "$KOUT/dtbs/tanzanite.dtbo" "$KOUT/dist/"
           cp "$KOUT"/modules-*.tar.gz "$KOUT/dist/"
           cp "$KOUT/built_device_modules.txt" "$KOUT/device_modules_build.log" "$KOUT/dist/"
           ls -lh "$KOUT/dist/"
