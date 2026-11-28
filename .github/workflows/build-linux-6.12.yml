@@ -185,6 +185,151 @@ jobs:
               fg = fg.replace(old_fg, new_fg, 1)
               open(fg_path, "w", encoding="utf-8").write(fg)
               print("[patch] Guarded fuel_gauge_set_fake_soh in hq_fg_class.c")
+
+          # 6. Enable standard Linux 6.12 /dev/fb0 fbdev emulation (Tux logo + scrolling TTY boot console!)
+          #    in mediatek_drm_v1 (mtk_drm_gem.c .vmap + mtk_drm_drv.c drm_fbdev_client_setup)
+          gem_path = "src/kernel_device_modules-6.12/drivers/gpu/drm/mediatek/mediatek_v2/v1/mtk_drm_gem.c"
+          gem = open(gem_path, "r", encoding="utf-8").read()
+          old_gem_funcs = """static const struct drm_gem_object_funcs mtk_drm_gem_object_funcs = {
+          \t.free = mtk_drm_gem_free_object,
+          \t.get_sg_table = mtk_gem_prime_get_sg_table,
+          \t.vm_ops = &drm_gem_dma_vm_ops,
+          };"""
+          new_gem_funcs = """static int mtk_drm_gem_vmap(struct drm_gem_object *obj, struct iosys_map *map)
+          {
+          \tstruct mtk_drm_gem_obj *mtk_gem = to_mtk_gem_obj(obj);
+
+          \tif (!mtk_gem->kvaddr)
+          \t\treturn -ENOMEM;
+          \tiosys_map_set_vaddr(map, mtk_gem->kvaddr);
+          \treturn 0;
+          }
+
+          static const struct drm_gem_object_funcs mtk_drm_gem_object_funcs = {
+          \t.free = mtk_drm_gem_free_object,
+          \t.get_sg_table = mtk_gem_prime_get_sg_table,
+          \t.vmap = mtk_drm_gem_vmap,
+          \t.vm_ops = &drm_gem_dma_vm_ops,
+          };"""
+          assert old_gem_funcs in gem, "mtk_drm_gem.c object_funcs anchor not found!"
+          gem = gem.replace(old_gem_funcs, new_gem_funcs, 1)
+          old_dumb = "mtk_gem = mtk_drm_gem_create(dev, args->size, false);"
+          assert old_dumb in gem, "mtk_drm_gem.c dumb_create anchor not found!"
+          gem = gem.replace(old_dumb, "mtk_gem = mtk_drm_gem_create(dev, args->size, true);", 1)
+          open(gem_path, "w", encoding="utf-8").write(gem)
+          print("[patch] Enabled alloc_kmap + .vmap in mtk_drm_gem.c")
+
+          drm_drv_path = "src/kernel_device_modules-6.12/drivers/gpu/drm/mediatek/mediatek_v2/v1/mtk_drm_drv.c"
+          ddrv = open(drm_drv_path, "r", encoding="utf-8").read()
+          inc_anchor = "#include <drm/drm_drv.h>"
+          assert inc_anchor in ddrv, "mtk_drm_drv.c include anchor not found!"
+          ddrv = ddrv.replace(inc_anchor, inc_anchor + "\n#include <linux/fb.h>\n#include <drm/drm_client.h>\n#include <drm/drm_fb_helper.h>\n#include <drm/drm_fbdev_client.h>", 1)
+
+          drv_struct_anchor = "static struct drm_driver mtk_drm_driver = {"
+          assert drv_struct_anchor in ddrv, "mtk_drm_drv.c struct anchor not found!"
+          fbdev_helper_code = """#ifdef CONFIG_DRM_FBDEV_EMULATION
+          static int mtk_linux_fb_open(struct fb_info *info, int user)
+          {
+          \tstruct drm_fb_helper *fb_helper = info->par;
+          \tif (user && !try_module_get(fb_helper->dev->driver->fops->owner))
+          \t\treturn -ENODEV;
+          \treturn 0;
+          }
+
+          static int mtk_linux_fb_release(struct fb_info *info, int user)
+          {
+          \tstruct drm_fb_helper *fb_helper = info->par;
+          \tif (user)
+          \t\tmodule_put(fb_helper->dev->driver->fops->owner);
+          \treturn 0;
+          }
+
+          static int mtk_linux_fb_mmap(struct fb_info *info, struct vm_area_struct *vma)
+          {
+          \tstruct drm_fb_helper *fb_helper = info->par;
+          \treturn drm_gem_prime_mmap(fb_helper->buffer->gem, vma);
+          }
+
+          static void mtk_linux_fb_destroy(struct fb_info *info)
+          {
+          \tstruct drm_fb_helper *fb_helper = info->par;
+          \tif (!fb_helper->dev)
+          \t\treturn;
+          \tdrm_fb_helper_fini(fb_helper);
+          \tdrm_client_buffer_vunmap(fb_helper->buffer);
+          \tdrm_client_framebuffer_delete(fb_helper->buffer);
+          \tdrm_client_release(&fb_helper->client);
+          \tdrm_fb_helper_unprepare(fb_helper);
+          \tkfree(fb_helper);
+          }
+
+          static const struct fb_ops mtk_linux_fb_ops = {
+          \t.owner = THIS_MODULE,
+          \t.fb_open = mtk_linux_fb_open,
+          \t.fb_release = mtk_linux_fb_release,
+          \t__FB_DEFAULT_DMAMEM_OPS_RDWR,
+          \tDRM_FB_HELPER_DEFAULT_OPS,
+          \t__FB_DEFAULT_DMAMEM_OPS_DRAW,
+          \t.fb_mmap = mtk_linux_fb_mmap,
+          \t.fb_destroy = mtk_linux_fb_destroy,
+          };
+
+          static int mtk_linux_fbdev_probe(struct drm_fb_helper *fb_helper,
+          \t\t\t\t struct drm_fb_helper_surface_size *sizes)
+          {
+          \tstruct drm_client_dev *client = &fb_helper->client;
+          \tstruct drm_device *dev = fb_helper->dev;
+          \tstruct drm_client_buffer *buffer;
+          \tstruct drm_framebuffer *fb;
+          \tstruct fb_info *info;
+          \tstruct iosys_map map;
+          \tu32 format;
+          \tint ret;
+
+          \tformat = drm_driver_legacy_fb_format(dev, sizes->surface_bpp, sizes->surface_depth);
+          \tbuffer = drm_client_framebuffer_create(client, sizes->surface_width,
+          \t\t\t\t\t       sizes->surface_height, format);
+          \tif (IS_ERR(buffer))
+          \t\treturn PTR_ERR(buffer);
+          \tfb = buffer->fb;
+
+          \tret = drm_client_buffer_vmap(buffer, &map);
+          \tif (ret) {
+          \t\tdrm_client_framebuffer_delete(buffer);
+          \t\treturn ret;
+          \t}
+
+          \tfb_helper->buffer = buffer;
+          \tfb_helper->fb = fb;
+          \tinfo = drm_fb_helper_alloc_info(fb_helper);
+          \tif (IS_ERR(info)) {
+          \t\tret = PTR_ERR(info);
+          \t\tfb_helper->fb = NULL;
+          \t\tfb_helper->buffer = NULL;
+          \t\tdrm_client_buffer_vunmap(buffer);
+          \t\tdrm_client_framebuffer_delete(buffer);
+          \t\treturn ret;
+          \t}
+          \tdrm_fb_helper_fill_info(info, fb_helper, sizes);
+          \tinfo->fbops = &mtk_linux_fb_ops;
+          \tinfo->flags |= FBINFO_VIRTFB;
+          \tinfo->screen_size = sizes->surface_height * fb->pitches[0];
+          \tinfo->screen_buffer = map.vaddr;
+          \tinfo->fix.smem_len = info->screen_size;
+          \treturn 0;
+          }
+          #endif
+
+          """
+          ddrv = ddrv.replace(drv_struct_anchor, fbdev_helper_code + drv_struct_anchor, 1)
+          fops_anchor = "\t.fops = &mtk_drm_fops,"
+          assert fops_anchor in ddrv, "mtk_drm_drv.c fops anchor not found!"
+          ddrv = ddrv.replace(fops_anchor, fops_anchor + "\n#ifdef CONFIG_DRM_FBDEV_EMULATION\n\t.fbdev_probe = mtk_linux_fbdev_probe,\n#endif", 1)
+          reg_anchor = "\tret = drm_dev_register(drm, 0);\n\tif (ret < 0)\n\t\tgoto err_deinit;"
+          assert reg_anchor in ddrv, "mtk_drm_drv.c drm_dev_register anchor not found!"
+          ddrv = ddrv.replace(reg_anchor, reg_anchor + "\n\tdrm_fbdev_client_setup(drm, NULL);", 1)
+          open(drm_drv_path, "w", encoding="utf-8").write(ddrv)
+          print("[patch] Added /dev/fb0 DRM fbdev emulation (Tux + TTY) to mtk_drm_drv.c")
           PY
 
       - name: Configure Linux 6.12.30 (GKI + MGK + Tanzanite Linux/Halium fragment)
@@ -251,12 +396,14 @@ jobs:
           KSRC=$(realpath src/kernel-6.12)
           KOUT=$(realpath out)
           DMOD=$(realpath src/kernel_device_modules-6.12)
+          EXT_DMOD=$(realpath src/vendor/mediatek/kernel_modules)
           mkdir -p "$KOUT/ddk_ko"
 
           python3 scripts/build_mtk_ddk_modules.py \
             --ksrc "$KSRC" \
             --kout "$KOUT" \
             --dmod "$DMOD" \
+            --ext-dmod "$EXT_DMOD" \
             --out-ko-dir "$KOUT/ddk_ko" \
             --jobs "$(nproc)" \
             --cc "ccache clang" 2>&1 | tee "$KOUT/device_modules_build.log"
@@ -312,6 +459,9 @@ jobs:
               interrupt-names = "job", "mmu", "gpu";
               clocks = <&topckgen_clk 10>, <&mfg_top_config_clk 0>;
               clock-names = "core", "bus";
+              assigned-clocks = <&topckgen_clk 10>, <&apmixedsys_clk 9>;
+              assigned-clock-parents = <&topckgen_clk 74>;
+              assigned-clock-rates = <0>, <850000000>;
               mali-supply = <&mt6358_vgpu_reg>;
               sram-supply = <&mt6358_vsram_gpu_reg>;
               power-domains = <&scpsys 4>, <&scpsys 5>;

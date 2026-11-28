@@ -105,16 +105,38 @@ SEED_MODULES = [
     "hqsysfs",
     "mediatek_drm_v1",
     "panel-o7-38-0c-0a-dsc-vdo",
-    # Touchscreen (FT3519T) & Power Supply
+    # Touchscreen (FT3519T), Battery, & Power Supply
     "xiaomi",
     "lct_tp",
     "switch_class",
     "ft3519t",
     "hq_fg_class",
     "mt6358-battery",
-    # Audio (MT6789 AFE + MT6366 codec)
+    # USB-C Type-C PD / OTG 5V Auto-Switch & Sub-PMIC
+    "rt-regmap",
+    "tcpc_sc660x",
+    "tcpc_ba41a",
+    "rt_pd_manager",
+    "tcpci_late_sync",
+    "subpmic",
+    "subpmic_charger",
+    "subpmic_sy",
+    "subpmic_sy_charger",
+    # UFS 2.2 Internal Storage (enables read-only vendor_a firmware copy & 1-click switch-slot!)
+    "ufs-mediatek-mod",
+    # Audio (MT6789 AFE + MT6366 + SmartPA + NVMEM efuse + CCCI smem)
+    "nvmem_mtk-devinfo",
+    "nvmem-mt635x-efuse",
+    "ccci_md_all",
     "snd-soc-mt6789-afe",
     "snd-soc-mt6366",
+    "snd-soc-sipa",
+    "mt6789-mt6366",
+    # WiFi & Bluetooth (MT6789 CONNAC1X from MTK_kernel_modules/connectivity)
+    "wmt_drv",
+    "wmt_chrdev_wifi",
+    "wlan_drv_gen4m_6789",
+    "bt_drv_connac1x",
 ]
 
 
@@ -147,6 +169,10 @@ def canonical_label(label: str, cur_pkg: str) -> str:
     m = re.match(r"^//kernel_device_modules-[^/:]+:(.+)$", label)
     if m:
         return f"//:{m.group(1)}"
+    # Keep //vendor/mediatek/kernel_modules/... normalized as //@ext/...
+    m = re.match(r"^//vendor/mediatek/kernel_modules/([^:]+):(.+)$", label)
+    if m:
+        return f"//@ext/{m.group(1)}:{m.group(2)}"
     if label.startswith(":"):
         return f"//{cur_pkg}:{label[1:]}"
     if label.startswith("//"):
@@ -159,8 +185,9 @@ def canonical_label(label: str, cur_pkg: str) -> str:
 
 
 class BazelCollector:
-    def __init__(self, dmod_root: str, kconfig: dict):
+    def __init__(self, dmod_root: str, kconfig: dict, ext_dmod_root: str = None):
         self.dmod_root = os.path.abspath(dmod_root)
+        self.ext_dmod_root = os.path.abspath(ext_dmod_root) if ext_dmod_root else None
         self.kconfig = kconfig
         self.modules = {}   # canonical_label -> dict
         self.headers = {}   # canonical_label -> dict
@@ -274,6 +301,7 @@ class BazelCollector:
             "False": False,
             "None": None,
             "kernel_version": "6.12",
+            "KERNEL_VERSION": "kernel-6.12",
             "DEFCONFIG_OVERLAYS": "",
             "glob": glob_fn,
             "select": select_fn,
@@ -303,6 +331,11 @@ class BazelCollector:
                 sub = re.sub(r"^//kernel_device_modules-[^/]+/?", "", bzl_ref)
                 sub = sub.replace(":", "/")
                 cand = os.path.join(self.dmod_root, sub)
+                if os.path.isfile(cand):
+                    target_path = cand
+            elif bzl_ref.startswith("//vendor/mediatek/kernel_modules/") and self.ext_dmod_root:
+                sub = re.sub(r"^//vendor/mediatek/kernel_modules/?", "", bzl_ref).replace(":", "/")
+                cand = os.path.join(self.ext_dmod_root, sub)
                 if os.path.isfile(cand):
                     target_path = cand
             elif not bzl_ref.startswith("//") and not bzl_ref.startswith("@"):
@@ -343,16 +376,17 @@ class BazelCollector:
         env["load"] = _load
         return env
 
-    def scan_all(self):
-        for root, dirs, files in os.walk(self.dmod_root):
-            # Skip hidden/build dirs
+    def _scan_tree(self, base_root: str, pkg_prefix: str = ""):
+        for root, dirs, files in os.walk(base_root):
             dirs[:] = [d for d in dirs if not d.startswith(".")]
             if "BUILD.bazel" not in files:
                 continue
             bpath = os.path.join(root, "BUILD.bazel")
-            pkg_rel = os.path.relpath(root, self.dmod_root)
+            pkg_rel = os.path.relpath(root, base_root)
             if pkg_rel == ".":
-                pkg_rel = ""
+                pkg_rel = pkg_prefix
+            elif pkg_prefix:
+                pkg_rel = f"{pkg_prefix}/{pkg_rel}"
             config_settings = {}
             env = self._make_env(pkg_rel, root, config_settings)
             try:
@@ -361,14 +395,24 @@ class BazelCollector:
             except Exception as exc:
                 self.parse_errors.append(f"{bpath}: {exc}")
 
+    def scan_all(self):
+        self._scan_tree(self.dmod_root, "")
+        if self.ext_dmod_root and os.path.isdir(self.ext_dmod_root):
+            conn_dir = os.path.join(self.ext_dmod_root, "connectivity")
+            if os.path.isdir(conn_dir):
+                self._scan_tree(conn_dir, "@ext/connectivity")
+
 
 def expand_vars(s: str, ksrc: str, dmod: str, pkg_dir: str) -> str:
+    top_dir = os.path.dirname(dmod)
+    s = re.sub(r"\$\(location\s+([^)]+)\)", lambda m: os.path.join(pkg_dir, m.group(1).strip()), s)
     s = s.replace("$(srctree)/$(src)", pkg_dir)
     s = s.replace("$(DEVICE_MODULES_PATH)", dmod)
     s = s.replace("$(srctree)", ksrc)
     s = s.replace("$(MTK_PLATFORM)", "mt6789")
     s = s.replace("$(ROOT_DIR)/$(KERNEL_DIR)", ksrc)
     s = s.replace("$(ROOT_DIR)/kernel_device_modules-6.12", dmod)
+    s = s.replace("$(TOP)", top_dir)
     s = s.replace("$(src)", pkg_dir)
     return s
 
@@ -439,6 +483,7 @@ def resolve_includes(target: dict, collector: BazelCollector, ksrc: str, dmod: s
         os.path.join(dmod, "drivers/gpu/drm/mediatek/mediatek_v2/v1"),
         os.path.join(dmod, "drivers/gpu/drm/mediatek/mediatek_v2/v1/mi_disp"),
         os.path.join(ksrc, "drivers/ufs/core"),
+        os.path.join(ksrc, "drivers/ufs/host"),
     ]:
         if os.path.isdir(common) and common not in inc_dirs:
             inc_dirs.append(common)
@@ -491,6 +536,7 @@ def main():
     ap.add_argument("--ksrc", required=True)
     ap.add_argument("--kout", required=True)
     ap.add_argument("--dmod", required=True)
+    ap.add_argument("--ext-dmod", default="")
     ap.add_argument("--out-ko-dir", required=True)
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     ap.add_argument("--cc", default="clang")
@@ -499,13 +545,15 @@ def main():
     ksrc = os.path.abspath(args.ksrc)
     kout = os.path.abspath(args.kout)
     dmod = os.path.abspath(args.dmod)
+    ext_dmod = os.path.abspath(args.ext_dmod) if args.ext_dmod else None
     out_ko_dir = os.path.abspath(args.out_ko_dir)
     os.makedirs(out_ko_dir, exist_ok=True)
 
     kconfig = load_dotconfig(os.path.join(kout, ".config"))
+    kconfig.setdefault("CONFIG_MTK_COMBO_CHIP_CONSYS_6789", "y")
     print(f"[ddk] Loaded {len(kconfig)} Kconfig symbols from {kout}/.config")
 
-    collector = BazelCollector(dmod, kconfig)
+    collector = BazelCollector(dmod, kconfig, ext_dmod_root=ext_dmod)
     collector.scan_all()
     print(f"[ddk] Discovered {len(collector.modules)} define_mgk_ddk_ko targets, "
           f"{len(collector.headers)} ddk_headers ({len(collector.parse_errors)} non-fatal parse notes)")
