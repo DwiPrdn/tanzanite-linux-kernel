@@ -1466,6 +1466,12 @@ jobs:
 
           hqs_path = "src/kernel_device_modules-6.12/drivers/power/supply/hq_chg/charger_policy/hq_charge_sysfs.c"
           hqs = open(hqs_path, "r", encoding="utf-8").read()
+          old_online_decl = """#if IS_ENABLED(CONFIG_XM_CHG_ANIMATION)
+          \tbool online = false;
+          #endif"""
+          new_online_decl = "\tbool online = false;"
+          assert old_online_decl in hqs, "hq_charge_sysfs.c online decl anchor not found!"
+          hqs = hqs.replace(old_online_decl, new_online_decl, 1)
           old_bms_guard = """\tif (IS_ERR_OR_NULL(manager->fg_psy)) {
           \t\thq_err("failed to get bms psy\\n");
           \t\treturn PTR_ERR(manager->fg_psy);
@@ -1567,6 +1573,17 @@ jobs:
           hqj = hqj.replace(old_jeita_soft, new_jeita_soft, 1)
           open(hqj_path, "w", encoding="utf-8").write(hqj)
           print("[patch] Guarded soft_soc_threshold in hq_jeita.c")
+
+          hqmh_path = "src/kernel_device_modules-6.12/drivers/power/supply/hq_chg/charger_policy/hq_charger_manager.h"
+          hqmh = open(hqmh_path, "r", encoding="utf-8").read()
+          old_soft_hdr = """#if IS_ENABLED(CONFIG_HUAQIN_SOFT_ITERM_SUPPORT)
+          \tint soft_term_status;"""
+          new_soft_hdr = """\tint soft_term_status;
+          #if IS_ENABLED(CONFIG_HUAQIN_SOFT_ITERM_SUPPORT)"""
+          assert old_soft_hdr in hqmh, "hq_charger_manager.h soft_term_status anchor not found!"
+          hqmh = hqmh.replace(old_soft_hdr, new_soft_hdr, 1)
+          open(hqmh_path, "w", encoding="utf-8").write(hqmh)
+          print("[patch] Exposed soft_term_status unconditionally in hq_charger_manager.h")
           PY
 
       - name: Configure Linux 6.12.30 (GKI + MGK + Tanzanite Linux/Halium fragment)
