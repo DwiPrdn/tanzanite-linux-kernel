@@ -1561,8 +1561,12 @@ jobs:
           \t\t\t}"""
           assert old_cap_clamp in hqs, "hq_charge_sysfs.c cap clamp anchor not found!"
           hqs = hqs.replace(old_cap_clamp, new_cap_clamp, 1)
+          old_pval_typo = "\tcycle_count = pval->intval;"
+          new_pval_typo = "\tcycle_count = pval.intval;"
+          assert old_pval_typo in hqs, "hq_charge_sysfs.c pval->intval typo anchor not found!"
+          hqs = hqs.replace(old_pval_typo, new_pval_typo, 1)
           open(hqs_path, "w", encoding="utf-8").write(hqs)
-          print("[patch] Patched hq_charge_sysfs.c with hardware VBAT ADC OCV Battery % fallback")
+          print("[patch] Patched hq_charge_sysfs.c with hardware VBAT ADC OCV Battery % fallback + pval typo fix")
 
           # 11c. Guard unguarded soft_soc_threshold in hq_jeita.c when CONFIG_HUAQIN_SOFT_ITERM_SUPPORT is off
           hqj_path = "src/kernel_device_modules-6.12/drivers/power/supply/hq_chg/charger_policy/hq_jeita.c"
