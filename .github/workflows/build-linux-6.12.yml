@@ -718,8 +718,9 @@ jobs:
               open(fg_path, "w", encoding="utf-8").write(fg)
               print("[patch] Guarded fuel_gauge_set_fake_soh in hq_fg_class.c")
 
-          # 6. Enable standard Linux 6.12 /dev/fb0 fbdev emulation (Tux logo + scrolling TTY boot console!)
-          #    in mediatek_drm_v1 (mtk_drm_gem.c .vmap + mtk_drm_drv.c drm_fbdev_client_setup)
+          # 6. Enable standard Linux 6.12 /dev/fb0 fbdev emulation (Tux + Plymouth + TTY!),
+          #    fix PRIME dma-buf .mmap, enable GPU/display fence sync (eliminates Panfrost GL flicker!),
+          #    eliminate LK-to-Linux 60Hz->120Hz race & OVL0_2L underflow, and make native 120Hz default!
           gem_path = "src/kernel_device_modules-6.12/drivers/gpu/drm/mediatek/mediatek_v2/v1/mtk_drm_gem.c"
           gem = open(gem_path, "r", encoding="utf-8").read()
           old_gem_funcs = """static const struct drm_gem_object_funcs mtk_drm_gem_object_funcs = {
@@ -727,7 +728,10 @@ jobs:
           \t.get_sg_table = mtk_gem_prime_get_sg_table,
           \t.vm_ops = &drm_gem_dma_vm_ops,
           };"""
-          new_gem_funcs = """static int mtk_drm_gem_vmap(struct drm_gem_object *obj, struct iosys_map *map)
+          new_gem_funcs = """static int mtk_drm_gem_object_mmap(struct drm_gem_object *obj,
+          \t\t\t\t   struct vm_area_struct *vma);
+
+          static int mtk_drm_gem_vmap(struct drm_gem_object *obj, struct iosys_map *map)
           {
           \tstruct mtk_drm_gem_obj *mtk_gem = to_mtk_gem_obj(obj);
 
@@ -741,21 +745,155 @@ jobs:
           \t.free = mtk_drm_gem_free_object,
           \t.get_sg_table = mtk_gem_prime_get_sg_table,
           \t.vmap = mtk_drm_gem_vmap,
+          \t.mmap = mtk_drm_gem_object_mmap,
           \t.vm_ops = &drm_gem_dma_vm_ops,
           };"""
           assert old_gem_funcs in gem, "mtk_drm_gem.c object_funcs anchor not found!"
           gem = gem.replace(old_gem_funcs, new_gem_funcs, 1)
+          # Avoid double-mmap & double-put now that drm_gem_mmap_obj() invokes obj->funcs->mmap directly
+          old_mmap_err = """\tret = dma_mmap_attrs(mtk_smmu_get_shared_device(priv->dma_dev), vma,
+          \t\t\tmtk_gem->cookie, mtk_gem->dma_addr, obj->size, mtk_gem->dma_attrs);
+          \tif (ret)
+          \t\tdrm_gem_vm_close(vma);
+
+          \treturn ret;"""
+          new_mmap_err = """\tret = dma_mmap_attrs(mtk_smmu_get_shared_device(priv->dma_dev), vma,
+          \t\t\tmtk_gem->cookie, mtk_gem->dma_addr, obj->size, mtk_gem->dma_attrs);
+          \treturn ret;"""
+          assert old_mmap_err in gem, "mtk_drm_gem.c mmap err anchor not found!"
+          gem = gem.replace(old_mmap_err, new_mmap_err, 1)
+          old_mmap_wrappers = """int mtk_drm_gem_mmap_buf(struct drm_gem_object *obj, struct vm_area_struct *vma)
+          {
+          \tint ret;
+
+          \tret = drm_gem_mmap_obj(obj, obj->size, vma);
+          \tif (ret)
+          \t\treturn ret;
+
+          \treturn mtk_drm_gem_object_mmap(obj, vma);
+          }
+
+          int mtk_drm_gem_mmap(struct file *filp, struct vm_area_struct *vma)
+          {
+          \tstruct drm_gem_object *obj;
+          \tint ret;
+
+          \tret = drm_gem_mmap(filp, vma);
+          \tif (ret)
+          \t\treturn ret;
+
+          \tobj = vma->vm_private_data;
+
+          \treturn mtk_drm_gem_object_mmap(obj, vma);
+          }"""
+          new_mmap_wrappers = """int mtk_drm_gem_mmap_buf(struct drm_gem_object *obj, struct vm_area_struct *vma)
+          {
+          \treturn drm_gem_mmap_obj(obj, obj->size, vma);
+          }
+
+          int mtk_drm_gem_mmap(struct file *filp, struct vm_area_struct *vma)
+          {
+          \treturn drm_gem_mmap(filp, vma);
+          }"""
+          assert old_mmap_wrappers in gem, "mtk_drm_gem.c mmap wrappers anchor not found!"
+          gem = gem.replace(old_mmap_wrappers, new_mmap_wrappers, 1)
           old_dumb = "mtk_gem = mtk_drm_gem_create(dev, args->size, false);"
           assert old_dumb in gem, "mtk_drm_gem.c dumb_create anchor not found!"
           gem = gem.replace(old_dumb, "mtk_gem = mtk_drm_gem_create(dev, args->size, true);", 1)
           open(gem_path, "w", encoding="utf-8").write(gem)
-          print("[patch] Enabled alloc_kmap + .vmap in mtk_drm_gem.c")
+          print("[patch] Enabled alloc_kmap + .vmap + .mmap (PRIME/fb0 mmap!) in mtk_drm_gem.c")
+
+          # 6b. Enable implicit dma_resv fence wait in mtk_drm_fb.c (waits for Mali-G57 Panfrost render completion!)
+          fb_path = "src/kernel_device_modules-6.12/drivers/gpu/drm/mediatek/mediatek_v2/v1/mtk_drm_fb.c"
+          fb_src = open(fb_path, "r", encoding="utf-8").read()
+          assert "#include <linux/dma-buf.h>" in fb_src, "mtk_drm_fb.c dma-buf include anchor not found!"
+          fb_src = fb_src.replace("#include <linux/dma-buf.h>", "#include <linux/dma-buf.h>\n#include <linux/dma-resv.h>", 1)
+          old_fb_wait = """int mtk_fb_wait(struct drm_framebuffer *fb)
+          {
+          \tstruct drm_gem_object *gem;
+          \tstruct dma_resv *resv;
+          \t//long ret;
+
+          \tif (!fb)
+          \t\treturn 0;
+
+          \tgem = mtk_fb_get_gem_obj(fb);
+          \tif (!gem || !gem->dma_buf || !gem->dma_buf->resv)
+          \t\treturn 0;
+
+          \tresv = gem->dma_buf->resv;
+          \t/* display wait for sync(DWFS), /kernel-5.15/drivers/dma-buf/dma-resv.c */
+          \t/*
+          \tret = dma_resv_wait_timeout_rcu(resv, false, true,
+          \t\t\t\t\tMAX_SCHEDULE_TIMEOUT);
+          \t*/
+
+          \t/* MAX_SCHEDULE_TIMEOUT on success, -ERESTARTSYS if interrupted */
+          \t/*
+          \tif (ret < 0) {
+          \t\tDDPAEE("%s:%d, invalid ret:%ld\\n",
+          \t\t\t__func__, __LINE__,
+          \t\t\tret);
+          \t\treturn ret;
+          \t}
+          \t*/
+          \treturn 0;
+          }"""
+          new_fb_wait = """int mtk_fb_wait(struct drm_framebuffer *fb)
+          {
+          \tstruct drm_gem_object *gem;
+          \tstruct dma_resv *resv;
+          \tlong ret;
+
+          \tif (!fb)
+          \t\treturn 0;
+
+          \tgem = mtk_fb_get_gem_obj(fb);
+          \tif (!gem)
+          \t\treturn 0;
+
+          \tresv = (gem->dma_buf && gem->dma_buf->resv) ? gem->dma_buf->resv : gem->resv;
+          \tif (!resv)
+          \t\treturn 0;
+
+          \tret = dma_resv_wait_timeout(resv, DMA_RESV_USAGE_WRITE, false,
+          \t\t\t\t    msecs_to_jiffies(2000));
+          \treturn (ret < 0) ? (int)ret : 0;
+          }"""
+          assert old_fb_wait in fb_src, "mtk_drm_fb.c mtk_fb_wait anchor not found!"
+          fb_src = fb_src.replace(old_fb_wait, new_fb_wait, 1)
+          open(fb_path, "w", encoding="utf-8").write(fb_src)
+          print("[patch] Enabled dma_resv_wait_timeout GPU fence sync in mtk_drm_fb.c")
 
           drm_drv_path = "src/kernel_device_modules-6.12/drivers/gpu/drm/mediatek/mediatek_v2/v1/mtk_drm_drv.c"
           ddrv = open(drm_drv_path, "r", encoding="utf-8").read()
           inc_anchor = "#include <drm/drm_drv.h>"
           assert inc_anchor in ddrv, "mtk_drm_drv.c include anchor not found!"
           ddrv = ddrv.replace(inc_anchor, inc_anchor + "\n#include <linux/fb.h>\n#include <drm/drm_client.h>\n#include <drm/drm_fb_helper.h>\n#include <drm/drm_fbdev_client.h>", 1)
+
+          old_wait_fences = """static void mtk_atomic_wait_for_fences(struct drm_atomic_state *state)
+          {
+          \tstruct drm_plane *plane;
+          \tstruct drm_plane_state *plane_state;
+          \tint i;
+
+          \tfor_each_old_plane_in_state(state, plane, plane_state, i)
+          \t\tmtk_fb_wait(plane->state->fb);
+          }"""
+          new_wait_fences = """static void mtk_atomic_wait_for_fences(struct drm_atomic_state *state)
+          {
+          \tstruct drm_plane *plane;
+          \tstruct drm_plane_state *plane_state;
+          \tint i;
+
+          \tdrm_atomic_helper_wait_for_fences(state->dev, state, false);
+          \tfor_each_new_plane_in_state(state, plane, plane_state, i) {
+          \t\tif (plane_state && plane_state->fb)
+          \t\t\tmtk_fb_wait(plane_state->fb);
+          \t}
+          }"""
+          assert old_wait_fences in ddrv, "mtk_drm_drv.c wait_for_fences anchor not found!"
+          ddrv = ddrv.replace(old_wait_fences, new_wait_fences, 1)
 
           drv_struct_anchor = "static struct drm_driver mtk_drm_driver = {"
           assert drv_struct_anchor in ddrv, "mtk_drm_drv.c struct anchor not found!"
@@ -857,20 +995,235 @@ jobs:
           fops_anchor = "\t.fops = &mtk_drm_fops,"
           assert fops_anchor in ddrv, "mtk_drm_drv.c fops anchor not found!"
           ddrv = ddrv.replace(fops_anchor, fops_anchor + "\n#ifdef CONFIG_DRM_FBDEV_EMULATION\n\t.fbdev_probe = mtk_linux_fbdev_probe,\n#endif", 1)
-          reg_anchor = "\tret = drm_dev_register(drm, 0);\n\tif (ret < 0)\n\t\tgoto err_deinit;"
+          reg_anchor = "\tret = drm_dev_register(drm, 0);\n\tif (ret < 0)\n\t\tgoto err_deinit;\n\n\tmtk_layering_rule_init(drm);"
           assert reg_anchor in ddrv, "mtk_drm_drv.c drm_dev_register anchor not found!"
-          ddrv = ddrv.replace(reg_anchor, reg_anchor + "\n\tdrm_fbdev_client_setup(drm, NULL);", 1)
+          ddrv = ddrv.replace(reg_anchor, reg_anchor + "\n\t{\n\t\textern void mtk_drm_crtc_suspend(struct drm_crtc *crtc);\n\t\tif (private->lateinit.worker)\n\t\t\tkthread_flush_work(&private->lateinit.work);\n\t\tif (private->crtc[0] && to_mtk_crtc(private->crtc[0])->enabled)\n\t\t\tmtk_drm_crtc_suspend(private->crtc[0]);\n\t}\n\tdrm_fbdev_client_setup(drm, NULL);", 1)
           open(drm_drv_path, "w", encoding="utf-8").write(ddrv)
-          print("[patch] Added /dev/fb0 DRM fbdev emulation (Tux + TTY) to mtk_drm_drv.c")
+          print("[patch] Added explicit+implicit fence sync, serialized LK->120Hz handoff, and /dev/fb0 fbdev in mtk_drm_drv.c")
 
-          # 7. Disable AMOLED 2s ESD recovery check loop in panel-o7-38-0c-0a-dsc-vdo.c
-          #    (prevents disp_echk from blanking Plymouth, /dev/fb0 TTY, and Weston every 2s!)
+          # 6c. Quiet per-frame HRT log spam in mtk_drm_crtc.c
+          crtc_path = "src/kernel_device_modules-6.12/drivers/gpu/drm/mediatek/mediatek_v2/v1/mtk_drm_crtc.c"
+          crtc_src = open(crtc_path, "r", encoding="utf-8").read()
+          old_hrt_log = """\t\tif (mtk_drm_helper_get_opt(mtk_drm->helper_opt, MTK_DRM_OPT_HRT))
+          \t\t\tDDPMSG("%s frame:%u correct invalid hrt to:%u, mode:%llu->%llu\\n","""
+          new_hrt_log = """\t\tif (mtk_drm_helper_get_opt(mtk_drm->helper_opt, MTK_DRM_OPT_HRT))
+          \t\t\tDDPINFO("%s frame:%u correct invalid hrt to:%u, mode:%llu->%llu\\n","""
+          assert old_hrt_log in crtc_src, "mtk_drm_crtc.c hrt log anchor not found!"
+          crtc_src = crtc_src.replace(old_hrt_log, new_hrt_log, 1)
+          open(crtc_path, "w", encoding="utf-8").write(crtc_src)
+          print("[patch] Demoted per-frame HRT message to DDPINFO in mtk_drm_crtc.c")
+
+          # 7. Patch panel-o7-38-0c-0a-dsc-vdo.c for native 120Hz default, auto-restored backlight,
+          #    vrefresh-based pmode matching (fixes 120Hz black screen!), and disabled 2s ESD blanking!
           panel_path = "src/kernel_device_modules-6.12/drivers/gpu/drm/panel/panel-o7-38-0c-0a-dsc-vdo.c"
           panel = open(panel_path, "r", encoding="utf-8").read()
           assert ".esd_check_enable = 1" in panel, "panel esd_check_enable anchor not found!"
           panel = panel.replace(".esd_check_enable = 1", ".esd_check_enable = 0")
+
+          # 7a. Restore brightness instead of 0x00, 0x00 during lcm_panel_fhd120_init & lcm_panel_fhd60_init
+          old_bl_zero = "\tlcm_dcs_write_seq_static(ctx, 0x51, 0x00, 0x00);"
+          new_bl_restore = """\t{
+          \t\tunsigned int init_bl = last_bl_level ? last_bl_level : 0x0400;
+          \t\tlcm_dcs_write_seq(ctx, 0x51, (u8)((init_bl >> 8) & 0x0F), (u8)(init_bl & 0xFF));
+          \t}"""
+          assert panel.count(old_bl_zero) == 2, f"Expected 2 occurrences of 0x51 zeroing, got {panel.count(old_bl_zero)}"
+          panel = panel.replace(old_bl_zero, new_bl_restore)
+
+          # 7b. Default lcm_panel_init fallback to 120Hz
+          old_pinit_sw = """\tswitch (ctx->pmode_id) {
+          \tcase 0:
+          \t\tlcm_panel_fhd60_init(ctx);
+          \t\tbreak;
+          \tcase 1:
+          \t\tlcm_panel_fhd120_init(ctx);
+          \t\tbreak;
+          \tdefault:
+          \t\tbreak;
+          \t}"""
+          new_pinit_sw = """\tswitch (ctx->pmode_id) {
+          \tcase 0:
+          \t\tlcm_panel_fhd60_init(ctx);
+          \t\tbreak;
+          \tcase 1:
+          \tcase 2:
+          \tdefault:
+          \t\tlcm_panel_fhd120_init(ctx);
+          \t\tbreak;
+          \t}"""
+          assert old_pinit_sw in panel, "panel lcm_panel_init switch anchor not found!"
+          panel = panel.replace(old_pinit_sw, new_pinit_sw, 1)
+
+          # 7c. Match pmode_id by drm_mode_vrefresh() & keep ctx->pmode_id synced in mtk_panel_ext_param_set()
+          old_conv = """int convert_mode_id_to_pmode_id(struct drm_panel *panel,
+          \tstruct drm_connector *connector, unsigned int mode)
+          {
+          \tstruct lcm *ctx = panel_to_lcm(panel);
+          \tstruct drm_display_mode *m, *pmode;
+          \tunsigned int i = 0;
+
+          \tlist_for_each_entry(m, &connector->modes, head) {
+          \t\tif (i == mode)
+          \t\t\tbreak;
+          \t\ti++;
+          \t}
+
+          \tif (list_empty(&ctx->probed_modes)) {
+          \t\tpr_info("ctx->probed_modes is empty\\n");
+          \t\treturn -1;
+          \t}
+
+          \ti = 0;
+          \tlist_for_each_entry(pmode, &ctx->probed_modes, head) {
+          \t\tif (drm_mode_equal(pmode, m))
+          \t\t\treturn i;
+          \t\ti++;
+          \t}
+
+          \treturn -1;
+          }"""
+          new_conv = """int convert_mode_id_to_pmode_id(struct drm_panel *panel,
+          \tstruct drm_connector *connector, unsigned int mode)
+          {
+          \tstruct drm_display_mode *m;
+          \tunsigned int i = 0;
+
+          \tlist_for_each_entry(m, &connector->modes, head) {
+          \t\tif (i == mode) {
+          \t\t\tint fps = drm_mode_vrefresh(m);
+          \t\t\tif (fps >= 110)
+          \t\t\t\treturn 1;
+          \t\t\tif (fps >= 80)
+          \t\t\t\treturn 2;
+          \t\t\treturn 0;
+          \t\t}
+          \t\ti++;
+          \t}
+          \treturn 1;
+          }"""
+          assert old_conv in panel, "panel convert_mode_id_to_pmode_id anchor not found!"
+          panel = panel.replace(old_conv, new_conv, 1)
+
+          old_param_set = """static int mtk_panel_ext_param_set(struct drm_panel *panel,
+          \t\t\tstruct drm_connector *connector, unsigned int mode)
+          {
+          \tstruct mtk_panel_ext *ext = find_panel_ext(panel);
+          \tint ret = 0;
+          \tint pmode_id = convert_mode_id_to_pmode_id(panel, connector, mode);
+
+          \tpr_info("[LCM/KE] %s mode:%d, pmode_id:%d\\n", __func__, mode, pmode_id);
+
+          \tswitch (pmode_id) {
+          \tcase 0:
+          \t\text->params = &ext_params_fhd_60;
+          \t\tbreak;
+          \tcase 1:
+          \t\text->params = &ext_params_fhd_120;
+          \t\tbreak;
+          \tcase 2:
+          \t\text->params = &ext_params_fhd_90;
+          \t\tbreak;
+          \tdefault:
+          \t\tret = 1;
+          \t}
+
+          \treturn ret;
+          }"""
+          new_param_set = """static int mtk_panel_ext_param_set(struct drm_panel *panel,
+          \t\t\tstruct drm_connector *connector, unsigned int mode)
+          {
+          \tstruct lcm *ctx = panel_to_lcm(panel);
+          \tstruct mtk_panel_ext *ext = find_panel_ext(panel);
+          \tint ret = 0;
+          \tint pmode_id = convert_mode_id_to_pmode_id(panel, connector, mode);
+
+          \tpr_info("[LCM/KE] %s mode:%d, pmode_id:%d\\n", __func__, mode, pmode_id);
+
+          \tswitch (pmode_id) {
+          \tcase 0:
+          \t\text->params = &ext_params_fhd_60;
+          \t\tbreak;
+          \tcase 1:
+          \t\text->params = &ext_params_fhd_120;
+          \t\tbreak;
+          \tcase 2:
+          \t\text->params = &ext_params_fhd_90;
+          \t\tbreak;
+          \tdefault:
+          \t\tret = 1;
+          \t}
+          \tif (!ret)
+          \t\tctx->pmode_id = pmode_id;
+
+          \treturn ret;
+          }"""
+          assert old_param_set in panel, "panel mtk_panel_ext_param_set anchor not found!"
+          panel = panel.replace(old_param_set, new_param_set, 1)
+
+          # 7d. Make 120Hz (fhd_120_mode, ext_params_fhd_120, pmode_id=1) the preferred mode 0!
+          old_get_modes = """\tmode0 = drm_mode_duplicate(connector->dev, &fhd_60_mode);
+          \tif (!mode0) {
+          \t\tdev_info(connector->dev->dev, "failed to add mode %ux%ux@%u\\n",
+          \t\t\tfhd_60_mode.hdisplay, fhd_60_mode.vdisplay,
+          \t\t\tdrm_mode_vrefresh(&fhd_60_mode));
+          \t\treturn -ENOMEM;
+          \t}
+
+          \tdrm_mode_set_name(mode0);
+          \tmode0->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
+          \tdrm_mode_probed_add(connector, mode0);
+          \tctx->pmode_id = 0;
+          \tlist_add_tail(&fhd_60_mode.head, &ctx->probed_modes);
+
+          \tmode1 = drm_mode_duplicate(connector->dev, &fhd_120_mode);
+          \tif (!mode1) {
+          \t\tdev_info(connector->dev->dev, "failed to add mode %ux%ux@%u\\n",
+          \t\t\tfhd_120_mode.hdisplay,
+          \t\t\tfhd_120_mode.vdisplay,
+          \t\t\tdrm_mode_vrefresh(&fhd_120_mode));
+          \t\treturn -ENOMEM;
+          \t}
+
+          \tdrm_mode_set_name(mode1);
+          \tmode1->type = DRM_MODE_TYPE_DRIVER;
+          \tdrm_mode_probed_add(connector, mode1);
+          \tlist_add_tail(&fhd_120_mode.head, &ctx->probed_modes);"""
+          new_get_modes = """\tmode0 = drm_mode_duplicate(connector->dev, &fhd_120_mode);
+          \tif (!mode0) {
+          \t\tdev_info(connector->dev->dev, "failed to add mode %ux%ux@%u\\n",
+          \t\t\tfhd_120_mode.hdisplay, fhd_120_mode.vdisplay,
+          \t\t\tdrm_mode_vrefresh(&fhd_120_mode));
+          \t\treturn -ENOMEM;
+          \t}
+
+          \tdrm_mode_set_name(mode0);
+          \tmode0->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
+          \tdrm_mode_probed_add(connector, mode0);
+          \tctx->pmode_id = 1;
+          \tlist_add_tail(&fhd_120_mode.head, &ctx->probed_modes);
+
+          \tmode1 = drm_mode_duplicate(connector->dev, &fhd_60_mode);
+          \tif (!mode1) {
+          \t\tdev_info(connector->dev->dev, "failed to add mode %ux%ux@%u\\n",
+          \t\t\tfhd_60_mode.hdisplay,
+          \t\t\tfhd_60_mode.vdisplay,
+          \t\t\tdrm_mode_vrefresh(&fhd_60_mode));
+          \t\treturn -ENOMEM;
+          \t}
+
+          \tdrm_mode_set_name(mode1);
+          \tmode1->type = DRM_MODE_TYPE_DRIVER;
+          \tdrm_mode_probed_add(connector, mode1);
+          \tlist_add_tail(&fhd_60_mode.head, &ctx->probed_modes);"""
+          assert old_get_modes in panel, "panel lcm_get_modes anchor not found!"
+          panel = panel.replace(old_get_modes, new_get_modes, 1)
+
+          old_ext_create = "ret = mtk_panel_ext_create(dev, &ext_params_fhd_60, &ext_funcs, &ctx->panel);"
+          new_ext_create = "ctx->pmode_id = 1;\n\tret = mtk_panel_ext_create(dev, &ext_params_fhd_120, &ext_funcs, &ctx->panel);"
+          assert old_ext_create in panel, "panel mtk_panel_ext_create anchor not found!"
+          panel = panel.replace(old_ext_create, new_ext_create, 1)
+
           open(panel_path, "w", encoding="utf-8").write(panel)
-          print("[patch] Disabled panel esd_check_enable (stops 2s blanking on Plymouth/TTY/Weston)")
+          print("[patch] Patched panel-o7-38-0c-0a-dsc-vdo.c: native 120Hz preferred, auto-backlight restore, vrefresh pmode sync, ESD off")
 
           # 8. Export get_smem_phy_start_addr() fallback in ccci_util_lib_main.c (which already includes
           #    ccci_util_lib_main.h -> mt-plat/mtk_ccci_common.h, avoiding ccci_util_dummy.c prototype clash
@@ -1042,6 +1395,8 @@ jobs:
           clang -E -nostdinc -undef -D__DTS__ -x assembler-with-cpp $INC_FLAGS \
             -o "$KOUT/dtbs/mt6789.dts.pp" \
             "$DMOD/arch/arm64/boot/dts/mediatek/mt6789.dts"
+          # Strip noisy Android initcall_debug=1 and loglevel=8 from mt6789.dts chosen/bootargs so Plymouth + TTY boot cleanly!
+          sed -i 's/initcall_debug=1//g; s/loglevel=8/loglevel=3/g' "$KOUT/dtbs/mt6789.dts.pp"
           cat >> "$KOUT/dtbs/mt6789.dts.pp" <<'DTEOF'
 
           / {
@@ -1208,7 +1563,7 @@ jobs:
             --tags_offset 0x07c80000 \
             --dtb_offset 0x07c80000 \
             --dtb "$KOUT/dtbs/mt6789-dttable.img" \
-            --vendor_cmdline "bootopt=64S3,32N2,64N2 console=tty0 loglevel=8" \
+            --vendor_cmdline "bootopt=64S3,32N2,64N2 console=tty0 quiet splash loglevel=3" \
             --vendor_ramdisk "$KOUT/vendor_ramdisk.cpio.gz" \
             --vendor_boot "$KOUT/dist/vendor_boot_b.img"
 

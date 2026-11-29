@@ -57,6 +57,7 @@ SEED_MODULES = [
     "spmi-mtk-pmif",
     "mtk-spmi-pmic",
     "mtk-pmic-keys",
+    "mtk-kpd",
     "rtc-mt6397",
     "i2c-mt65xx",
     "mtk-mbox",
@@ -563,12 +564,23 @@ def main():
     print(f"[ddk] Discovered {len(collector.modules)} define_mgk_ddk_ko targets, "
           f"{len(collector.headers)} ddk_headers ({len(collector.parse_errors)} non-fatal parse notes)")
 
-    # Build normalized name -> list of labels index
+    # Build normalized name -> list of labels index (preferring Huaqin hq_typec/tcpc over generic mediatek/typec/tcpc!)
     by_norm = defaultdict(list)
     for lbl, info in collector.modules.items():
+        if lbl.startswith("//drivers/misc/mediatek/typec/tcpc:"):
+            hq_alt = lbl.replace("//drivers/misc/mediatek/typec/tcpc:", "//drivers/misc/hq_typec/tcpc:", 1)
+            if hq_alt in collector.modules:
+                continue
         by_norm[norm_name(info["name"])].append(lbl)
         if info.get("out"):
             by_norm[norm_name(info["out"])].append(lbl)
+
+    def remap_preferred_label(lbl: str) -> str:
+        if lbl.startswith("//drivers/misc/mediatek/typec/tcpc:"):
+            hq_alt = lbl.replace("//drivers/misc/mediatek/typec/tcpc:", "//drivers/misc/hq_typec/tcpc:", 1)
+            if hq_alt in collector.modules:
+                return hq_alt
+        return lbl
 
     # Match seed targets (preferring non-other-SoC paths if multiple)
     selected = set()
@@ -579,7 +591,7 @@ def main():
             missing_seeds.append(seed)
             continue
         for c in cands:
-            selected.add(c)
+            selected.add(remap_preferred_label(c))
     print(f"[ddk] Matched {len(selected)} direct seed targets (unmatched optional seeds: {len(missing_seeds)})")
     if missing_seeds:
         print(f"[ddk] Unmatched seed names (may be built-in or differently named): {', '.join(missing_seeds)}")
@@ -595,7 +607,7 @@ def main():
         for raw_dep in info.get("ko_deps") or []:
             if not isinstance(raw_dep, str):
                 continue
-            dlbl = canonical_label(raw_dep, info["pkg"])
+            dlbl = remap_preferred_label(canonical_label(raw_dep, info["pkg"]))
             if dlbl in collector.modules:
                 dep_graph[lbl].add(dlbl)
                 if dlbl not in selected:
@@ -605,6 +617,7 @@ def main():
                 # Fallback by short target name after ':'
                 short = raw_dep.split(":")[-1]
                 for cand in by_norm.get(norm_name(short), []):
+                    cand = remap_preferred_label(cand)
                     dep_graph[lbl].add(cand)
                     if cand not in selected:
                         selected.add(cand)
