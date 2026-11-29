@@ -1326,47 +1326,25 @@ jobs:
               print("[patch] Forced TYPEC_ROLE_TRY_SNK in tcpc_ba41a.c")
 
           # 10b. Fix rt_pd_manager.c to use Huaqin primary_chg (5V OTG boost!) instead of disabled mtk_charger,
-          #      and make unused chg_psy optional so /sys/class/typec/port0 + OTG 5V always bind cleanly!
+          #      avoiding charger_class.h vs hq_charger_class.h 'charger_ops' clash, and make unused chg_psy optional!
           rtpd_path = "src/kernel_device_modules-6.12/drivers/misc/hq_typec/tcpc/rt_pd_manager.c"
           rtpd = open(rtpd_path, "r", encoding="utf-8").read()
-          old_rtpd_probe = """#if IS_ENABLED(CONFIG_MTK_CHARGER)
-          \trpmd->chg_dev = get_charger_by_name("primary_chg");
-          \tif (!rpmd->chg_dev) {
-          \t\tdev_notice(rpmd->dev, "%s get chg dev fail\\n", __func__);
-          \t\tret = -ENODEV;
-          \t\tgoto err_get_chg_dev;
-          \t}
-          #endif /* CONFIG_MTK_CHARGER */
-
-          \trpmd->chg_psy = power_supply_get_by_name("usb");
+          assert "#if IS_ENABLED(CONFIG_MTK_CHARGER)" in rtpd, "rt_pd_manager.c CONFIG_MTK_CHARGER anchor not found!"
+          rtpd = rtpd.replace(
+              "#if IS_ENABLED(CONFIG_MTK_CHARGER)",
+              "#if IS_ENABLED(CONFIG_MTK_CHARGER) && !IS_ENABLED(CONFIG_HUAQIN_CHARGER_MANAGER)",
+          )
+          old_rtpd_psy = """\trpmd->chg_psy = power_supply_get_by_name("usb");
           \tif (!rpmd->chg_psy) {
           \t\tdev_notice(rpmd->dev, "%s get chg psy fail\\n", __func__);
           \t\tret = -EPROBE_DEFER;
           \t\tgoto err_get_chg_psy;
           \t}"""
-          new_rtpd_probe = """#if IS_ENABLED(CONFIG_MTK_CHARGER) && !IS_ENABLED(CONFIG_HUAQIN_CHARGER_MANAGER)
-          \trpmd->chg_dev = get_charger_by_name("primary_chg");
-          \tif (!rpmd->chg_dev) {
-          \t\tdev_notice(rpmd->dev, "%s get chg dev fail\\n", __func__);
-          \t\tret = -ENODEV;
-          \t\tgoto err_get_chg_dev;
-          \t}
-          #endif /* CONFIG_MTK_CHARGER */
-
-          \trpmd->chg_psy = power_supply_get_by_name("usb");
+          new_rtpd_psy = """\trpmd->chg_psy = power_supply_get_by_name("usb");
           \tif (!rpmd->chg_psy)
           \t\tdev_info(rpmd->dev, "%s usb psy not ready yet (optional)\\n", __func__);"""
-          assert old_rtpd_probe in rtpd, "rt_pd_manager.c probe anchor not found!"
-          rtpd = rtpd.replace(old_rtpd_probe, new_rtpd_probe, 1)
-          old_rtpd_disch = """#if IS_ENABLED(CONFIG_MTK_CHARGER)
-          \t\tcharger_dev_enable_discharge(rpmd->chg_dev, noti->en_state.en);
-          #endif /* CONFIG_MTK_CHARGER */"""
-          new_rtpd_disch = """#if IS_ENABLED(CONFIG_MTK_CHARGER) && !IS_ENABLED(CONFIG_HUAQIN_CHARGER_MANAGER)
-          \t\tif (rpmd->chg_dev)
-          \t\t\tcharger_dev_enable_discharge(rpmd->chg_dev, noti->en_state.en);
-          #endif /* CONFIG_MTK_CHARGER */"""
-          assert old_rtpd_disch in rtpd, "rt_pd_manager.c discharge anchor not found!"
-          rtpd = rtpd.replace(old_rtpd_disch, new_rtpd_disch, 1)
+          assert old_rtpd_psy in rtpd, "rt_pd_manager.c chg_psy anchor not found!"
+          rtpd = rtpd.replace(old_rtpd_psy, new_rtpd_psy, 1)
           old_rtpd_put = "\tpower_supply_put(rpmd->chg_psy);"
           new_rtpd_put = "\tif (rpmd->chg_psy)\n\t\tpower_supply_put(rpmd->chg_psy);"
           rtpd = rtpd.replace(old_rtpd_put, new_rtpd_put)
@@ -1579,6 +1557,16 @@ jobs:
           hqs = hqs.replace(old_cap_clamp, new_cap_clamp, 1)
           open(hqs_path, "w", encoding="utf-8").write(hqs)
           print("[patch] Patched hq_charge_sysfs.c with hardware VBAT ADC OCV Battery % fallback")
+
+          # 11c. Guard unguarded soft_soc_threshold in hq_jeita.c when CONFIG_HUAQIN_SOFT_ITERM_SUPPORT is off
+          hqj_path = "src/kernel_device_modules-6.12/drivers/power/supply/hq_chg/charger_policy/hq_jeita.c"
+          hqj = open(hqj_path, "r", encoding="utf-8").read()
+          old_jeita_soft = "\tchip->soft_soc_threshold = 100;"
+          new_jeita_soft = "#if IS_ENABLED(CONFIG_HUAQIN_SOFT_ITERM_SUPPORT)\n\tchip->soft_soc_threshold = 100;\n#endif"
+          assert old_jeita_soft in hqj, "hq_jeita.c soft_soc_threshold anchor not found!"
+          hqj = hqj.replace(old_jeita_soft, new_jeita_soft, 1)
+          open(hqj_path, "w", encoding="utf-8").write(hqj)
+          print("[patch] Guarded soft_soc_threshold in hq_jeita.c")
           PY
 
       - name: Configure Linux 6.12.30 (GKI + MGK + Tanzanite Linux/Halium fragment)
