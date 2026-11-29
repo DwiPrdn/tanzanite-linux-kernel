@@ -123,6 +123,8 @@ SEED_MODULES = [
     "subpmic_charger",
     "subpmic_sy",
     "subpmic_sy_charger",
+    "main_chg",
+    "hq_pd_adapter",
     # Audio (MT6789 AFE + MT6366 + SmartPA + NVMEM efuse; get_smem_phy_start_addr stubbed in ccci_util_lib)
     "nvmem_mtk-devinfo",
     "nvmem-mt635x-efuse",

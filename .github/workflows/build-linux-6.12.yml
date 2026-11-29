@@ -1285,6 +1285,300 @@ jobs:
               abzl = abzl.replace(drop_dep, "")
           open(abzl_path, "w", encoding="utf-8").write(abzl)
           print("[patch] Removed snd-soc-mtk-scp-ultra & elliptic-ultrasound from mt6789/BUILD.bazel")
+
+          # 10. Enable always-on USB-C DRP (Try.SNK) + 5V OTG Boost + Auto Host/Device Role Switch!
+          # 10a. Override stock dtbo SNK-Only role_def in tcpc_sc660x.c & tcpc_ba41a.c -> TYPEC_ROLE_TRY_SNK
+          sc_tcpc_path = "src/kernel_device_modules-6.12/drivers/misc/hq_typec/tcpc/tcpc_sc660x.c"
+          sc_tcpc = open(sc_tcpc_path, "r", encoding="utf-8").read()
+          old_sc_role = """\tif (of_property_read_u32(np, "sc-tcpc,role_def", &val) >= 0) {
+          \t\tif (val >= TYPEC_ROLE_NR)
+          \t\t\tdesc->role_def = TYPEC_ROLE_DRP;
+          \t\telse
+          \t\t\tdesc->role_def = val;
+          \t} else {
+          \t\tdev_info(dev, "use default Role DRP\\n");
+          \t\tdesc->role_def = TYPEC_ROLE_DRP;
+          \t}"""
+          new_sc_role = """\t/* Linux dualboot: override stock MIUI SNK-only DT role so USB-C OTG 5V Host works automatically! */
+          \tdev_info(dev, "Linux dualboot: forcing Type-C role_def = TYPEC_ROLE_TRY_SNK\\n");
+          \tdesc->role_def = TYPEC_ROLE_TRY_SNK;"""
+          assert old_sc_role in sc_tcpc, "tcpc_sc660x.c role_def anchor not found!"
+          sc_tcpc = sc_tcpc.replace(old_sc_role, new_sc_role, 1)
+          open(sc_tcpc_path, "w", encoding="utf-8").write(sc_tcpc)
+          print("[patch] Forced TYPEC_ROLE_TRY_SNK in tcpc_sc660x.c")
+
+          ba_tcpc_path = "src/kernel_device_modules-6.12/drivers/misc/hq_typec/tcpc/tcpc_ba41a.c"
+          ba_tcpc = open(ba_tcpc_path, "r", encoding="utf-8").read()
+          old_ba_role = """\tif (of_property_read_u32(np, "rt-tcpc,role_def", &val) >= 0) {
+          \t\tif (val >= TYPEC_ROLE_NR)
+          \t\t\tdesc->role_def = TYPEC_ROLE_DRP;
+          \t\telse
+          \t\t\tdesc->role_def = val;
+          \t} else {
+          \t\tdev_info(dev, "use default Role DRP\\n");
+          \t\tdesc->role_def = TYPEC_ROLE_DRP;
+          \t}"""
+          new_ba_role = """\tdev_info(dev, "Linux dualboot: forcing Type-C role_def = TYPEC_ROLE_TRY_SNK\\n");
+          \tdesc->role_def = TYPEC_ROLE_TRY_SNK;"""
+          if old_ba_role in ba_tcpc:
+              ba_tcpc = ba_tcpc.replace(old_ba_role, new_ba_role, 1)
+              open(ba_tcpc_path, "w", encoding="utf-8").write(ba_tcpc)
+              print("[patch] Forced TYPEC_ROLE_TRY_SNK in tcpc_ba41a.c")
+
+          # 10b. Fix rt_pd_manager.c to use Huaqin primary_chg (5V OTG boost!) instead of disabled mtk_charger,
+          #      and make unused chg_psy optional so /sys/class/typec/port0 + OTG 5V always bind cleanly!
+          rtpd_path = "src/kernel_device_modules-6.12/drivers/misc/hq_typec/tcpc/rt_pd_manager.c"
+          rtpd = open(rtpd_path, "r", encoding="utf-8").read()
+          old_rtpd_probe = """#if IS_ENABLED(CONFIG_MTK_CHARGER)
+          \trpmd->chg_dev = get_charger_by_name("primary_chg");
+          \tif (!rpmd->chg_dev) {
+          \t\tdev_notice(rpmd->dev, "%s get chg dev fail\\n", __func__);
+          \t\tret = -ENODEV;
+          \t\tgoto err_get_chg_dev;
+          \t}
+          #endif /* CONFIG_MTK_CHARGER */
+
+          \trpmd->chg_psy = power_supply_get_by_name("usb");
+          \tif (!rpmd->chg_psy) {
+          \t\tdev_notice(rpmd->dev, "%s get chg psy fail\\n", __func__);
+          \t\tret = -EPROBE_DEFER;
+          \t\tgoto err_get_chg_psy;
+          \t}"""
+          new_rtpd_probe = """#if IS_ENABLED(CONFIG_MTK_CHARGER) && !IS_ENABLED(CONFIG_HUAQIN_CHARGER_MANAGER)
+          \trpmd->chg_dev = get_charger_by_name("primary_chg");
+          \tif (!rpmd->chg_dev) {
+          \t\tdev_notice(rpmd->dev, "%s get chg dev fail\\n", __func__);
+          \t\tret = -ENODEV;
+          \t\tgoto err_get_chg_dev;
+          \t}
+          #endif /* CONFIG_MTK_CHARGER */
+
+          \trpmd->chg_psy = power_supply_get_by_name("usb");
+          \tif (!rpmd->chg_psy)
+          \t\tdev_info(rpmd->dev, "%s usb psy not ready yet (optional)\\n", __func__);"""
+          assert old_rtpd_probe in rtpd, "rt_pd_manager.c probe anchor not found!"
+          rtpd = rtpd.replace(old_rtpd_probe, new_rtpd_probe, 1)
+          old_rtpd_disch = """#if IS_ENABLED(CONFIG_MTK_CHARGER)
+          \t\tcharger_dev_enable_discharge(rpmd->chg_dev, noti->en_state.en);
+          #endif /* CONFIG_MTK_CHARGER */"""
+          new_rtpd_disch = """#if IS_ENABLED(CONFIG_MTK_CHARGER) && !IS_ENABLED(CONFIG_HUAQIN_CHARGER_MANAGER)
+          \t\tif (rpmd->chg_dev)
+          \t\t\tcharger_dev_enable_discharge(rpmd->chg_dev, noti->en_state.en);
+          #endif /* CONFIG_MTK_CHARGER */"""
+          assert old_rtpd_disch in rtpd, "rt_pd_manager.c discharge anchor not found!"
+          rtpd = rtpd.replace(old_rtpd_disch, new_rtpd_disch, 1)
+          old_rtpd_put = "\tpower_supply_put(rpmd->chg_psy);"
+          new_rtpd_put = "\tif (rpmd->chg_psy)\n\t\tpower_supply_put(rpmd->chg_psy);"
+          rtpd = rtpd.replace(old_rtpd_put, new_rtpd_put)
+          open(rtpd_path, "w", encoding="utf-8").write(rtpd)
+          print("[patch] Patched rt_pd_manager.c for Huaqin primary_chg 5V OTG boost & optional usb psy")
+
+          # 10c. Patch extcon-mtk-usb.c to defer probe until type_c_port0 exists, always honor Type-C SNK/SRC,
+          #      and sync initial Type-C attach state immediately on registration!
+          ext_path = "src/kernel_device_modules-6.12/drivers/misc/mediatek/extcon/extcon-mtk-usb.c"
+          ext = open(ext_path, "r", encoding="utf-8").read()
+          old_ext_role = """\t/* initial usb role */
+          \tif (extcon->role_sw)
+          \t\textcon->c_role = USB_ROLE_NONE;"""
+          new_ext_role = """#if IS_ENABLED(CONFIG_TCPC_CLASS)
+          \tif (of_property_read_string(dev->of_node, "tcpc", &tcpc_name) == 0 &&
+          \t    !tcpc_dev_get_by_name(tcpc_name)) {
+          \t\tdev_info(dev, "deferring probe until tcpc %s is ready\\n", tcpc_name);
+          \t\tusb_role_switch_put(extcon->role_sw);
+          \t\treturn -EPROBE_DEFER;
+          \t}
+          #endif
+
+          \t/* initial usb role */
+          \tif (extcon->role_sw)
+          \t\textcon->c_role = USB_ROLE_NONE;"""
+          assert old_ext_role in ext, "extcon-mtk-usb.c role anchor not found!"
+          ext = ext.replace(old_ext_role, new_ext_role, 1)
+
+          old_ext_bypass = """\textcon->bypss_typec_sink =
+          \t\tof_property_read_bool(dev->of_node,
+          \t\t\t"mediatek,bypss-typec-sink");"""
+          new_ext_bypass = """\t/* Linux dualboot: always allow Type-C SNK to enable USB Device (RNDIS) without waiting for BC1.2 */
+          \textcon->bypss_typec_sink = false;"""
+          assert old_ext_bypass in ext, "extcon-mtk-usb.c bypss_typec_sink anchor not found!"
+          ext = ext.replace(old_ext_bypass, new_ext_bypass, 1)
+
+          old_ext_tcpc_end = """\textcon->tcpc_dev = tcpc_dev;
+
+          \treturn 0;
+          }"""
+          new_ext_tcpc_end = """\textcon->tcpc_dev = tcpc_dev;
+
+          \t/* Sync current Type-C state if cable/OTG was already attached before extcon probed */
+          \tswitch (tcpm_inquire_typec_attach_state(tcpc_dev)) {
+          \tcase TYPEC_ATTACHED_SRC:
+          \tcase TYPEC_ATTACHED_DEBUG:
+          \t\tdev_info(extcon->dev, "initial Type-C SRC attached -> USB_ROLE_HOST\\n");
+          \t\tmtk_usb_extcon_set_role(extcon, USB_ROLE_HOST);
+          \t\tbreak;
+          \tcase TYPEC_ATTACHED_SNK:
+          \tcase TYPEC_ATTACHED_NORP_SRC:
+          \tcase TYPEC_ATTACHED_CUSTOM_SRC:
+          \tcase TYPEC_ATTACHED_DBGACC_SNK:
+          \t\tdev_info(extcon->dev, "initial Type-C SNK attached -> USB_ROLE_DEVICE\\n");
+          \t\tmtk_usb_extcon_set_role(extcon, USB_ROLE_DEVICE);
+          \t\tbreak;
+          \tdefault:
+          \t\tbreak;
+          \t}
+
+          \treturn 0;
+          }"""
+          assert old_ext_tcpc_end in ext, "extcon-mtk-usb.c tcpc_init end anchor not found!"
+          ext = ext.replace(old_ext_tcpc_end, new_ext_tcpc_end, 1)
+          open(ext_path, "w", encoding="utf-8").write(ext)
+          print("[patch] Patched extcon-mtk-usb.c: -EPROBE_DEFER on tcpc, always SNK/SRC role switch, initial attach sync")
+
+          # 11. Patch Huaqin main_chg (hq_charger_manager.c & hq_charge_sysfs.c):
+          #     - Prevent 10-min hrtime_otg_work from downgrading Type-C back to SNK Only!
+          #     - Guard NULL g_policy / manager->tcpc for crash-proof operation!
+          #     - Provide accurate live Li-Po 4.45V VBAT OCV Battery % fallback when Android fuelgauged isn't running!
+          hqm_path = "src/kernel_device_modules-6.12/drivers/power/supply/hq_chg/charger_policy/hq_charger_manager.c"
+          hqm = open(hqm_path, "r", encoding="utf-8").read()
+          old_hrtime = "\t\ttcpm_typec_change_role(manager->tcpc, TYPEC_ROLE_SNK);"
+          new_hrtime = "\t\ttcpm_typec_change_role(manager->tcpc, TYPEC_ROLE_TRY_SNK);"
+          assert old_hrtime in hqm, "hq_charger_manager.c hrtime_otg_work anchor not found!"
+          hqm = hqm.replace(old_hrtime, new_hrtime, 1)
+
+          old_fcc_gp = "if (value >= FASTCHARGE_MIN_CURR && (g_policy->state == POLICY_RUNNING)) {"
+          new_fcc_gp = "if (value >= FASTCHARGE_MIN_CURR && g_policy && (g_policy->state == POLICY_RUNNING)) {"
+          assert old_fcc_gp in hqm, "hq_charger_manager.c fcc g_policy anchor not found!"
+          hqm = hqm.replace(old_fcc_gp, new_fcc_gp, 1)
+
+          old_thr_gp = """\t\t\tchargerpump_policy_stop(g_policy);"""
+          new_thr_gp = """\t\t\tif (g_policy)
+          \t\t\t\tchargerpump_policy_stop(g_policy);"""
+          assert old_thr_gp in hqm, "hq_charger_manager.c stop g_policy anchor not found!"
+          hqm = hqm.replace(old_thr_gp, new_thr_gp, 1)
+
+          old_thr_gp2 = """\tif (manager->pd_contract_update) {
+          \t\tmanager->pd_contract_update = false;
+          \t\tif (g_policy->state != POLICY_RUNNING)
+          \t\t\tchargerpump_policy_stop(g_policy);
+          \t}
+
+          \tif ((manager->pd_active == CHARGE_PD_PPS_ACTIVE) && (g_policy->state == POLICY_NO_START))
+          \t\tchargerpump_policy_start(g_policy);
+
+          \tif (g_policy->state != POLICY_RUNNING) {"""
+          new_thr_gp2 = """\tif (manager->pd_contract_update) {
+          \t\tmanager->pd_contract_update = false;
+          \t\tif (g_policy && g_policy->state != POLICY_RUNNING)
+          \t\t\tchargerpump_policy_stop(g_policy);
+          \t}
+
+          \tif (g_policy && (manager->pd_active == CHARGE_PD_PPS_ACTIVE) && (g_policy->state == POLICY_NO_START))
+          \t\tchargerpump_policy_start(g_policy);
+
+          \tif (!g_policy || g_policy->state != POLICY_RUNNING) {"""
+          assert old_thr_gp2 in hqm, "hq_charger_manager.c thread g_policy anchor not found!"
+          hqm = hqm.replace(old_thr_gp2, new_thr_gp2, 1)
+
+          old_sh_tcpc = "\tif (manager->tcpc->ops->set_dis_vconn_ov) {"
+          new_sh_tcpc = "\tif (manager->tcpc && manager->tcpc->ops && manager->tcpc->ops->set_dis_vconn_ov) {"
+          assert old_sh_tcpc in hqm, "hq_charger_manager.c shutdown tcpc anchor not found!"
+          hqm = hqm.replace(old_sh_tcpc, new_sh_tcpc, 1)
+          open(hqm_path, "w", encoding="utf-8").write(hqm)
+          print("[patch] Patched hq_charger_manager.c (permanent TRY_SNK OTG + NULL g_policy/tcpc guards)")
+
+          hqs_path = "src/kernel_device_modules-6.12/drivers/power/supply/hq_chg/charger_policy/hq_charge_sysfs.c"
+          hqs = open(hqs_path, "r", encoding="utf-8").read()
+          old_bms_guard = """\tif (IS_ERR_OR_NULL(manager->fg_psy)) {
+          \t\thq_err("failed to get bms psy\\n");
+          \t\treturn PTR_ERR(manager->fg_psy);
+          \t}"""
+          new_bms_guard = """\tif (IS_ERR_OR_NULL(manager->fg_psy)) {
+          \t\tint mv = 0, st_tmp = 0, st_chg = POWER_SUPPLY_STATUS_DISCHARGING;
+          \t\tstatic const int ocv_mv[]  = { 3400, 3600, 3700, 3780, 3860, 3980, 4120, 4280, 4380 };
+          \t\tstatic const int ocv_soc[] = {    1,    5,   15,   30,   50,   70,   85,   95,  100 };
+          \t\tif (manager->charger) {
+          \t\t\tcharger_get_chg_status(manager->charger, &st_tmp, &st_chg);
+          \t\t\tcharger_get_adc(manager->charger, CHG_ADC_VBAT, &mv);
+          \t\t\tif (mv <= 0) {
+          \t\t\t\tcharger_adc_enable(manager->charger, true);
+          \t\t\t\tcharger_get_adc(manager->charger, CHG_ADC_VBAT, &mv);
+          \t\t\t}
+          \t\t}
+          \t\tswitch (psp) {
+          \t\tcase POWER_SUPPLY_PROP_STATUS:
+          \t\t\tval->intval = st_chg;
+          \t\t\treturn 0;
+          \t\tcase POWER_SUPPLY_PROP_VOLTAGE_NOW:
+          \t\t\tval->intval = (mv > 0 ? mv : 3850) * 1000;
+          \t\t\treturn 0;
+          \t\tcase POWER_SUPPLY_PROP_CAPACITY: {
+          \t\t\tint adj = (mv > 0 ? mv : 3850) - (st_chg == POWER_SUPPLY_STATUS_CHARGING ? 70 : 0);
+          \t\t\tint soc = 100, k;
+          \t\t\tif (adj <= ocv_mv[0]) soc = ocv_soc[0];
+          \t\t\telse {
+          \t\t\t\tfor (k = 1; k < ARRAY_SIZE(ocv_mv); k++) {
+          \t\t\t\t\tif (adj <= ocv_mv[k]) {
+          \t\t\t\t\t\tsoc = ocv_soc[k-1] + (adj - ocv_mv[k-1]) * (ocv_soc[k] - ocv_soc[k-1]) / (ocv_mv[k] - ocv_mv[k-1]);
+          \t\t\t\t\t\tbreak;
+          \t\t\t\t\t}
+          \t\t\t\t}
+          \t\t\t}
+          \t\t\tval->intval = soc;
+          \t\t\treturn 0;
+          \t\t}
+          \t\tcase POWER_SUPPLY_PROP_PRESENT:
+          \t\t\tval->intval = 1;
+          \t\t\treturn 0;
+          \t\tcase POWER_SUPPLY_PROP_TEMP:
+          \t\t\tval->intval = 300;
+          \t\t\treturn 0;
+          \t\tcase POWER_SUPPLY_PROP_HEALTH:
+          \t\t\tval->intval = POWER_SUPPLY_HEALTH_GOOD;
+          \t\t\treturn 0;
+          \t\tcase POWER_SUPPLY_PROP_TECHNOLOGY:
+          \t\t\tval->intval = POWER_SUPPLY_TECHNOLOGY_LIPO;
+          \t\t\treturn 0;
+          \t\tdefault:
+          \t\t\tval->intval = 0;
+          \t\t\treturn 0;
+          \t\t}
+          \t}"""
+          assert old_bms_guard in hqs, "hq_charge_sysfs.c bms guard anchor not found!"
+          hqs = hqs.replace(old_bms_guard, new_bms_guard, 1)
+
+          old_cap_clamp = """\t\t\tif (val->intval <= 1)
+          \t\t\t\tval->intval = 1;"""
+          new_cap_clamp = """\t\t\tif (val->intval <= 1 && manager->charger) {
+          \t\t\t\tint mv = 0, st_tmp = 0, st_chg = POWER_SUPPLY_STATUS_DISCHARGING;
+          \t\t\t\tstatic const int ocv_mv[]  = { 3400, 3600, 3700, 3780, 3860, 3980, 4120, 4280, 4380 };
+          \t\t\t\tstatic const int ocv_soc[] = {    1,    5,   15,   30,   50,   70,   85,   95,  100 };
+          \t\t\t\tcharger_get_chg_status(manager->charger, &st_tmp, &st_chg);
+          \t\t\t\tcharger_get_adc(manager->charger, CHG_ADC_VBAT, &mv);
+          \t\t\t\tif (mv <= 0) {
+          \t\t\t\t\tcharger_adc_enable(manager->charger, true);
+          \t\t\t\t\tcharger_get_adc(manager->charger, CHG_ADC_VBAT, &mv);
+          \t\t\t\t}
+          \t\t\t\tif (mv > 2500) {
+          \t\t\t\t\tint adj = mv - (st_chg == POWER_SUPPLY_STATUS_CHARGING ? 70 : 0);
+          \t\t\t\t\tint soc = 100, k;
+          \t\t\t\t\tif (adj <= ocv_mv[0]) soc = ocv_soc[0];
+          \t\t\t\t\telse {
+          \t\t\t\t\t\tfor (k = 1; k < ARRAY_SIZE(ocv_mv); k++) {
+          \t\t\t\t\t\t\tif (adj <= ocv_mv[k]) {
+          \t\t\t\t\t\t\t\tsoc = ocv_soc[k-1] + (adj - ocv_mv[k-1]) * (ocv_soc[k] - ocv_soc[k-1]) / (ocv_mv[k] - ocv_mv[k-1]);
+          \t\t\t\t\t\t\t\tbreak;
+          \t\t\t\t\t\t\t}
+          \t\t\t\t\t\t}
+          \t\t\t\t\t}
+          \t\t\t\t\tval->intval = soc;
+          \t\t\t\t} else {
+          \t\t\t\t\tval->intval = 1;
+          \t\t\t\t}
+          \t\t\t}"""
+          assert old_cap_clamp in hqs, "hq_charge_sysfs.c cap clamp anchor not found!"
+          hqs = hqs.replace(old_cap_clamp, new_cap_clamp, 1)
+          open(hqs_path, "w", encoding="utf-8").write(hqs)
+          print("[patch] Patched hq_charge_sysfs.c with hardware VBAT ADC OCV Battery % fallback")
           PY
 
       - name: Configure Linux 6.12.30 (GKI + MGK + Tanzanite Linux/Halium fragment)
@@ -1578,7 +1872,7 @@ jobs:
             --tags_offset 0x07c80000 \
             --dtb_offset 0x07c80000 \
             --dtb "$KOUT/dtbs/mt6789-dttable.img" \
-            --vendor_cmdline "bootopt=64S3,32N2,64N2 console=tty0 quiet splash loglevel=3" \
+            --vendor_cmdline "bootopt=64S3,32N2,64N2 console=tty0 quiet splash loglevel=3 plymouth.ignore-serial-consoles" \
             --vendor_ramdisk "$KOUT/vendor_ramdisk.cpio.gz" \
             --vendor_boot "$KOUT/dist/vendor_boot_b.img"
 
