@@ -90,10 +90,95 @@ jobs:
             echo "0x00" > src/kernel_device_modules-6.12/drivers/input/touchscreen/FT3519T/include/pramboot/FT5452J_Pramboot_V4.1_20210427.i
           fi
 
-          # 4. Patch Panfrost for MT6789 (Mali-G57 MC2: vgpu+vsram_gpu supplies, MFG2+MFG3 core0/core1 domains,
-          #    and enable bus_clock CLK_MFGCFG_BG3D AFTER regulators & MFG power domains are turned ON!)
+          # 4. Patch Panfrost for MT6789 (Mali-G57 MC2 id 0x9093):
+          #    - Backport upstream Collabora AARCH64_4K MMU (f91e534f4e60 + f49dfccc76fe + 21fc936cae38 + 81645377c231)
+          #    - Explicit GPU_MODEL(g57, 0x9093) + GPU_COHERENCY_ENABLE = COHERENCY_NONE
+          #    - MT6789 gpufreq hardware init: disable ACP (INFRACFG_AO 0x10001290 |= BIT(9)) + MFG_TOP_CONFIG (0x13fbf000) CG/timestamp
+          #    - Safe bus_clock (CLK_MFGCFG_BG3D) toggle across runtime PM suspend/resume + live-tunable Helio G200 1.1GHz@0.90V boost!
           python3 - <<'PY'
-          # 4a. Add mediatek,mt6789-mali to panfrost_drv.c
+          # 4a. panfrost_regs.h: add GPU_COHERENCY_ENABLE, COHERENCY_NONE, AS_MEMATTR_AARCH64_*, AS_TRANSCFG_*, AS_TRANSTAB_AARCH64_4K_ADDR_MASK
+          regs_path = "src/kernel-6.12/drivers/gpu/drm/panfrost/panfrost_regs.h"
+          regs = open(regs_path, "r", encoding="utf-8").read()
+          coh_anchor = "#define   COHERENCY_ACE\t\t\tBIT(1)"
+          assert coh_anchor in regs, "panfrost_regs.h coherency anchor not found!"
+          regs = regs.replace(coh_anchor, coh_anchor + "\n#define GPU_COHERENCY_ENABLE\t\t0x304\t/* (RW) Coherency protocol selection */\n#define   COHERENCY_NONE\t\t31", 1)
+
+          memattr_anchor = "#define AS_MEMATTR_HI(as)\t\t(MMU_AS(as) + 0x0C) /* (RW) Memory attributes for address space n, high word. */"
+          assert memattr_anchor in regs, "panfrost_regs.h AS_MEMATTR_HI anchor not found!"
+          regs = regs.replace(memattr_anchor, memattr_anchor + """
+          #define   AS_MEMATTR_AARCH64_INNER_ALLOC_IMPL\t\t(2 << 2)
+          #define   AS_MEMATTR_AARCH64_INNER_ALLOC_EXPL(w, r)\t((3 << 2) | \\
+          \t\t\t\t\t\t\t ((w) ? BIT(0) : 0) | \\
+          \t\t\t\t\t\t\t ((r) ? BIT(1) : 0))
+          #define   AS_MEMATTR_AARCH64_SH_MIDGARD_INNER\t\t(0 << 4)
+          #define   AS_MEMATTR_AARCH64_SH_CPU_INNER\t\t(1 << 4)
+          #define   AS_MEMATTR_AARCH64_SH_CPU_INNER_SHADER_COH\t(2 << 4)
+          #define   AS_MEMATTR_AARCH64_SHARED\t\t\t(0 << 6)
+          #define   AS_MEMATTR_AARCH64_INNER_OUTER_NC\t\t(1 << 6)
+          #define   AS_MEMATTR_AARCH64_INNER_OUTER_WB\t\t(2 << 6)
+          #define   AS_MEMATTR_AARCH64_FAULT\t\t\t(3 << 6)""", 1)
+
+          tcfg_anchor = "#define AS_TRANSCFG_HI(as)\t\t(MMU_AS(as) + 0x34) /* (RW) Translation table configuration for address space n, high word */"
+          assert tcfg_anchor in regs, "panfrost_regs.h AS_TRANSCFG_HI anchor not found!"
+          regs = regs.replace(tcfg_anchor, tcfg_anchor + """
+          #define   AS_TRANSCFG_ADRMODE_LEGACY\t\t\t(0 << 0)
+          #define   AS_TRANSCFG_ADRMODE_UNMAPPED\t\t\t(1 << 0)
+          #define   AS_TRANSCFG_ADRMODE_IDENTITY\t\t\t(2 << 0)
+          #define   AS_TRANSCFG_ADRMODE_AARCH64_4K\t\t(6 << 0)
+          #define   AS_TRANSCFG_ADRMODE_AARCH64_64K\t\t(8 << 0)
+          #define   AS_TRANSCFG_INA_BITS(x)\t\t\t((x) << 6)
+          #define   AS_TRANSCFG_OUTA_BITS(x)\t\t\t((x) << 14)
+          #define   AS_TRANSCFG_SL_CONCAT\t\t\t\tBIT(22)
+          #define   AS_TRANSCFG_PTW_MEMATTR_NC\t\t\t(1 << 24)
+          #define   AS_TRANSCFG_PTW_MEMATTR_WB\t\t\t(2 << 24)
+          #define   AS_TRANSCFG_PTW_SH_NS\t\t\t\t(0 << 28)
+          #define   AS_TRANSCFG_PTW_SH_OS\t\t\t\t(2 << 28)
+          #define   AS_TRANSCFG_PTW_SH_IS\t\t\t\t(3 << 28)
+          #define   AS_TRANSCFG_PTW_RA\t\t\t\tBIT(30)
+          #define   AS_TRANSCFG_DISABLE_HIER_AP\t\t\tBIT(33)
+          #define   AS_TRANSCFG_DISABLE_AF_FAULT\t\t\tBIT(34)
+          #define   AS_TRANSCFG_WXN\t\t\t\tBIT(35)
+          #define   AS_TRANSCFG_XREADABLE\t\t\t\tBIT(36)""", 1)
+
+          ttab_anchor = "#define AS_TRANSTAB_LPAE_SHARE_OUTER\t\tBIT(4)"
+          assert ttab_anchor in regs, "panfrost_regs.h AS_TRANSTAB anchor not found!"
+          regs = regs.replace(ttab_anchor, ttab_anchor + "\n\n#define AS_TRANSTAB_AARCH64_4K_ADDR_MASK\t0xfffffffffffffff0ULL", 1)
+          open(regs_path, "w", encoding="utf-8").write(regs)
+          print("[patch] Added AARCH64_4K & COHERENCY_ENABLE defs to panfrost_regs.h")
+
+          # 4b. panfrost_device.h: add GPU_QUIRK_FORCE_AARCH64_PGTABLE, mmu->cfg, and MT6789 MFG/INFRA iomem pointers
+          devh_path = "src/kernel-6.12/drivers/gpu/drm/panfrost/panfrost_device.h"
+          devh = open(devh_path, "r", encoding="utf-8").read()
+          pm_enum_anchor = "enum panfrost_gpu_pm {\n\tGPU_PM_CLK_DIS,\n\tGPU_PM_VREG_OFF,\n};"
+          assert pm_enum_anchor in devh, "panfrost_device.h pm enum anchor not found!"
+          devh = devh.replace(pm_enum_anchor, pm_enum_anchor + """
+
+          enum panfrost_gpu_quirks {
+          \tGPU_QUIRK_FORCE_AARCH64_PGTABLE,
+          };""", 1)
+
+          pmf_anchor = "\t/* Allowed PM features */\n\tu8 pm_features;\n};"
+          assert pmf_anchor in devh, "panfrost_device.h pm_features anchor not found!"
+          devh = devh.replace(pmf_anchor, "\t/* Allowed PM features */\n\tu8 pm_features;\n\n\t/* GPU configuration quirks */\n\tu8 gpu_quirks;\n};", 1)
+
+          iomem_anchor = "\tvoid __iomem *iomem;"
+          assert iomem_anchor in devh, "panfrost_device.h iomem anchor not found!"
+          devh = devh.replace(iomem_anchor, "\tvoid __iomem *iomem;\n\tvoid __iomem *mt6789_mfg_top;\n\tvoid __iomem *mt6789_infracfg_ao;", 1)
+
+          mmul_anchor = "\tatomic_t as_count;\n\tstruct list_head list;\n};"
+          assert mmul_anchor in devh, "panfrost_device.h mmu list anchor not found!"
+          devh = devh.replace(mmul_anchor, """\tatomic_t as_count;
+          \tstruct list_head list;
+          \tstruct {
+          \t\tu64 transtab;
+          \t\tu64 memattr;
+          \t\tu64 transcfg;
+          \t} cfg;
+          };""", 1)
+          open(devh_path, "w", encoding="utf-8").write(devh)
+          print("[patch] Added GPU_QUIRK_FORCE_AARCH64_PGTABLE & MT6789 reg bases to panfrost_device.h")
+
+          # 4c. panfrost_drv.c: add mediatek,mt6789-mali with GPU_QUIRK_FORCE_AARCH64_PGTABLE
           drv_path = "src/kernel-6.12/drivers/gpu/drm/panfrost/panfrost_drv.c"
           drv = open(drv_path, "r", encoding="utf-8").read()
           anchor1 = 'static const char * const mediatek_mt8186_pm_domains[] = { "core0", "core1" };'
@@ -105,6 +190,7 @@ jobs:
           \t.supply_names = mediatek_mt6789_supplies,
           \t.num_pm_domains = ARRAY_SIZE(mediatek_mt6789_pm_domains),
           \t.pm_domain_names = mediatek_mt6789_pm_domains,
+          \t.gpu_quirks = BIT(GPU_QUIRK_FORCE_AARCH64_PGTABLE),
           };
 
           '''
@@ -113,19 +199,359 @@ jobs:
           assert anchor2 in drv, "panfrost_drv.c anchor2 not found!"
           drv = drv.replace(anchor2, '{ .compatible = "mediatek,mt6789-mali", .data = &mediatek_mt6789_data },\n\t' + anchor2, 1)
           open(drv_path, "w", encoding="utf-8").write(drv)
-          print("[patch] Added mediatek,mt6789-mali to panfrost_drv.c")
+          print("[patch] Added mediatek,mt6789-mali (with GPU_QUIRK_FORCE_AARCH64_PGTABLE) to panfrost_drv.c")
 
-          # 4b. MT6789 Helio G200 boost (default 1.1 GHz @ 0.90V, live-tunable via module_param!) + defer bus_clock until after pm_domains
+          # 4d. panfrost_gpu.c: explicit 0x9093 Mali-G57 model + GPU_COHERENCY_ENABLE = COHERENCY_NONE (keep 40-bit DMA mask!)
+          pgpu_path = "src/kernel-6.12/drivers/gpu/drm/panfrost/panfrost_gpu.c"
+          pgpu = open(pgpu_path, "r", encoding="utf-8").read()
+          g57_anchor = "\tGPU_MODEL(g57, 0x9003,\n\t\tGPU_REV(g57, 0, 0)),"
+          assert g57_anchor in pgpu, "panfrost_gpu.c g57 0x9003 anchor not found!"
+          pgpu = pgpu.replace(g57_anchor, g57_anchor + "\n\n\t/* MediaTek MT8188 / MT6789 Mali-G57 */\n\tGPU_MODEL(g57, 0x9093,\n\t\tGPU_REV(g57, 0, 0)),", 1)
+
+          quirk_end_anchor = "\t/* Here goes platform specific quirks */\n\tif (pfdev->comp->vendor_quirk)"
+          assert quirk_end_anchor in pgpu, "panfrost_gpu.c vendor_quirk anchor not found!"
+          pgpu = pgpu.replace(quirk_end_anchor, """\tif (panfrost_has_hw_feature(pfdev, HW_FEATURE_COHERENCY_REG) && !pfdev->coherent) {
+          \t\tgpu_write(pfdev, GPU_COHERENCY_ENABLE, COHERENCY_NONE);
+          \t\tdev_info_once(pfdev->dev, "GPU coherency_features=0x%x -> COHERENCY_ENABLE=0x%x\\n",
+          \t\t\t      pfdev->features.coherency_features,
+          \t\t\t      gpu_read(pfdev, GPU_COHERENCY_ENABLE));
+          \t}
+
+          """ + quirk_end_anchor, 1)
+          open(pgpu_path, "w", encoding="utf-8").write(pgpu)
+          print("[patch] Added Mali-G57 0x9093 + GPU_COHERENCY_ENABLE=COHERENCY_NONE in panfrost_gpu.c (40-bit DMA intact)")
+
+          # 4e. panfrost_mmu.c: backport Collabora AARCH64_4K pgtable + AS_TRANSCFG + mair_to_memattr + IOMMU_CACHE!
+          pmmu_path = "src/kernel-6.12/drivers/gpu/drm/panfrost/panfrost_mmu.c"
+          pmmu = open(pmmu_path, "r", encoding="utf-8").read()
+          mmu_hdr_anchor = "#define mmu_read(dev, reg) readl(dev->iomem + reg)"
+          assert mmu_hdr_anchor in pmmu, "panfrost_mmu.c mmu_read anchor not found!"
+          pmmu = pmmu.replace(mmu_hdr_anchor, mmu_hdr_anchor + """
+
+          static u64 mair_to_memattr(u64 mair, bool coherent)
+          {
+          \tu64 memattr = 0;
+          \tu32 i;
+
+          \tfor (i = 0; i < 8; i++) {
+          \t\tu8 in_attr = mair >> (8 * i), out_attr;
+          \t\tu8 outer = in_attr >> 4, inner = in_attr & 0xf;
+
+          \t\tif (!(outer & 3) || !(outer & 4) || !(inner & 4)) {
+          \t\t\tout_attr = AS_MEMATTR_AARCH64_INNER_OUTER_NC |
+          \t\t\t\t   AS_MEMATTR_AARCH64_SH_MIDGARD_INNER |
+          \t\t\t\t   AS_MEMATTR_AARCH64_INNER_ALLOC_EXPL(false, false);
+          \t\t} else {
+          \t\t\tout_attr = AS_MEMATTR_AARCH64_INNER_OUTER_WB |
+          \t\t\t\t   AS_MEMATTR_AARCH64_INNER_ALLOC_EXPL(inner & 1, inner & 2);
+          \t\t\tif (!coherent)
+          \t\t\t\tout_attr |= AS_MEMATTR_AARCH64_SH_MIDGARD_INNER;
+          \t\t\telse
+          \t\t\t\tout_attr |= AS_MEMATTR_AARCH64_SH_CPU_INNER;
+          \t\t}
+
+          \t\tmemattr |= (u64)out_attr << (8 * i);
+          \t}
+
+          \treturn memattr;
+          }""", 1)
+
+          old_mmu_en = """static void panfrost_mmu_enable(struct panfrost_device *pfdev, struct panfrost_mmu *mmu)
+          {
+          \tint as_nr = mmu->as;
+          \tstruct io_pgtable_cfg *cfg = &mmu->pgtbl_cfg;
+          \tu64 transtab = cfg->arm_mali_lpae_cfg.transtab;
+          \tu64 memattr = cfg->arm_mali_lpae_cfg.memattr;
+
+          \tmmu_hw_do_operation_locked(pfdev, as_nr, 0, ~0ULL, AS_COMMAND_FLUSH_MEM);
+
+          \tmmu_write(pfdev, AS_TRANSTAB_LO(as_nr), lower_32_bits(transtab));
+          \tmmu_write(pfdev, AS_TRANSTAB_HI(as_nr), upper_32_bits(transtab));
+
+          \t/* Need to revisit mem attrs.
+          \t * NC is the default, Mali driver is inner WT.
+          \t */
+          \tmmu_write(pfdev, AS_MEMATTR_LO(as_nr), lower_32_bits(memattr));
+          \tmmu_write(pfdev, AS_MEMATTR_HI(as_nr), upper_32_bits(memattr));
+
+          \twrite_cmd(pfdev, as_nr, AS_COMMAND_UPDATE);
+          }
+
+          static void panfrost_mmu_disable(struct panfrost_device *pfdev, u32 as_nr)
+          {
+          \tmmu_hw_do_operation_locked(pfdev, as_nr, 0, ~0ULL, AS_COMMAND_FLUSH_MEM);
+
+          \tmmu_write(pfdev, AS_TRANSTAB_LO(as_nr), 0);
+          \tmmu_write(pfdev, AS_TRANSTAB_HI(as_nr), 0);
+
+          \tmmu_write(pfdev, AS_MEMATTR_LO(as_nr), 0);
+          \tmmu_write(pfdev, AS_MEMATTR_HI(as_nr), 0);
+
+          \twrite_cmd(pfdev, as_nr, AS_COMMAND_UPDATE);
+          }"""
+          new_mmu_en = """static void panfrost_mmu_enable(struct panfrost_device *pfdev, struct panfrost_mmu *mmu)
+          {
+          \tint as_nr = mmu->as;
+          \tu64 transtab = mmu->cfg.transtab;
+          \tu64 memattr = mmu->cfg.memattr;
+          \tu64 transcfg = mmu->cfg.transcfg;
+
+          \tmmu_hw_do_operation_locked(pfdev, as_nr, 0, ~0ULL, AS_COMMAND_FLUSH_MEM);
+
+          \tmmu_write(pfdev, AS_TRANSTAB_LO(as_nr), lower_32_bits(transtab));
+          \tmmu_write(pfdev, AS_TRANSTAB_HI(as_nr), upper_32_bits(transtab));
+
+          \tmmu_write(pfdev, AS_MEMATTR_LO(as_nr), lower_32_bits(memattr));
+          \tmmu_write(pfdev, AS_MEMATTR_HI(as_nr), upper_32_bits(memattr));
+
+          \tmmu_write(pfdev, AS_TRANSCFG_LO(as_nr), lower_32_bits(transcfg));
+          \tmmu_write(pfdev, AS_TRANSCFG_HI(as_nr), upper_32_bits(transcfg));
+
+          \twrite_cmd(pfdev, as_nr, AS_COMMAND_UPDATE);
+          }
+
+          static void panfrost_mmu_disable(struct panfrost_device *pfdev, u32 as_nr)
+          {
+          \tmmu_hw_do_operation_locked(pfdev, as_nr, 0, ~0ULL, AS_COMMAND_FLUSH_MEM);
+
+          \tmmu_write(pfdev, AS_TRANSTAB_LO(as_nr), 0);
+          \tmmu_write(pfdev, AS_TRANSTAB_HI(as_nr), 0);
+
+          \tmmu_write(pfdev, AS_MEMATTR_LO(as_nr), 0);
+          \tmmu_write(pfdev, AS_MEMATTR_HI(as_nr), 0);
+
+          \tmmu_write(pfdev, AS_TRANSCFG_LO(as_nr), AS_TRANSCFG_ADRMODE_UNMAPPED);
+          \tmmu_write(pfdev, AS_TRANSCFG_HI(as_nr), 0);
+
+          \twrite_cmd(pfdev, as_nr, AS_COMMAND_UPDATE);
+          }
+
+          static int mmu_cfg_init_mali_lpae(struct panfrost_mmu *mmu)
+          {
+          \tstruct io_pgtable_cfg *pgtbl_cfg = &mmu->pgtbl_cfg;
+
+          \tmmu->cfg.transtab = pgtbl_cfg->arm_mali_lpae_cfg.transtab;
+          \tmmu->cfg.memattr = pgtbl_cfg->arm_mali_lpae_cfg.memattr;
+          \tmmu->cfg.transcfg = AS_TRANSCFG_ADRMODE_LEGACY;
+          \treturn 0;
+          }
+
+          static int mmu_cfg_init_aarch64_4k(struct panfrost_mmu *mmu)
+          {
+          \tstruct io_pgtable_cfg *pgtbl_cfg = &mmu->pgtbl_cfg;
+          \tstruct panfrost_device *pfdev = mmu->pfdev;
+
+          \tif (drm_WARN_ON(pfdev->ddev, pgtbl_cfg->arm_lpae_s1_cfg.ttbr &
+          \t\t\t~AS_TRANSTAB_AARCH64_4K_ADDR_MASK))
+          \t\treturn -EINVAL;
+
+          \tmmu->cfg.transtab = pgtbl_cfg->arm_lpae_s1_cfg.ttbr;
+          \tmmu->cfg.memattr = mair_to_memattr(pgtbl_cfg->arm_lpae_s1_cfg.mair,
+          \t\t\t\t\t   pgtbl_cfg->coherent_walk);
+          \tmmu->cfg.transcfg = AS_TRANSCFG_PTW_MEMATTR_WB |
+          \t\t\t    AS_TRANSCFG_PTW_RA |
+          \t\t\t    AS_TRANSCFG_ADRMODE_AARCH64_4K |
+          \t\t\t    AS_TRANSCFG_INA_BITS(55 - pgtbl_cfg->ias);
+          \tif (pgtbl_cfg->coherent_walk)
+          \t\tmmu->cfg.transcfg |= AS_TRANSCFG_PTW_SH_OS;
+
+          \treturn 0;
+          }
+
+          static int panfrost_mmu_cfg_init(struct panfrost_mmu *mmu,
+          \t\t\t\t enum io_pgtable_fmt fmt)
+          {
+          \tstruct panfrost_device *pfdev = mmu->pfdev;
+
+          \tswitch (fmt) {
+          \tcase ARM_64_LPAE_S1:
+          \t\treturn mmu_cfg_init_aarch64_4k(mmu);
+          \tcase ARM_MALI_LPAE:
+          \t\treturn mmu_cfg_init_mali_lpae(mmu);
+          \tdefault:
+          \t\tdrm_WARN(pfdev->ddev, 1, "Invalid pgtable format");
+          \t\treturn -EINVAL;
+          \t}
+          }"""
+          assert old_mmu_en in pmmu, "panfrost_mmu.c enable/disable anchor not found!"
+          pmmu = pmmu.replace(old_mmu_en, new_mmu_en, 1)
+
+          old_map_prot = "\tint prot = IOMMU_READ | IOMMU_WRITE;"
+          assert old_map_prot in pmmu, "panfrost_mmu.c map prot anchor not found!"
+          pmmu = pmmu.replace(old_map_prot, "\tint prot = IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE;", 1)
+
+          old_flt_prot = "\t\t   IOMMU_WRITE | IOMMU_READ | IOMMU_NOEXEC, sgt);"
+          assert old_flt_prot in pmmu, "panfrost_mmu.c fault prot anchor not found!"
+          pmmu = pmmu.replace(old_flt_prot, "\t\t   IOMMU_WRITE | IOMMU_READ | IOMMU_CACHE | IOMMU_NOEXEC, sgt);", 1)
+
+          old_ctx = """struct panfrost_mmu *panfrost_mmu_ctx_create(struct panfrost_device *pfdev)
+          {
+          \tstruct panfrost_mmu *mmu;
+
+          \tmmu = kzalloc(sizeof(*mmu), GFP_KERNEL);
+          \tif (!mmu)
+          \t\treturn ERR_PTR(-ENOMEM);
+
+          \tmmu->pfdev = pfdev;
+          \tspin_lock_init(&mmu->mm_lock);
+
+          \t/* 4G enough for now. can be 48-bit */
+          \tdrm_mm_init(&mmu->mm, SZ_32M >> PAGE_SHIFT, (SZ_4G - SZ_32M) >> PAGE_SHIFT);
+          \tmmu->mm.color_adjust = panfrost_drm_mm_color_adjust;
+
+          \tINIT_LIST_HEAD(&mmu->list);
+          \tmmu->as = -1;
+
+          \tmmu->pgtbl_cfg = (struct io_pgtable_cfg) {
+          \t\t.pgsize_bitmap\t= SZ_4K | SZ_2M,
+          \t\t.ias\t\t= FIELD_GET(0xff, pfdev->features.mmu_features),
+          \t\t.oas\t\t= FIELD_GET(0xff00, pfdev->features.mmu_features),
+          \t\t.coherent_walk\t= pfdev->coherent,
+          \t\t.tlb\t\t= &mmu_tlb_ops,
+          \t\t.iommu_dev\t= pfdev->dev,
+          \t};
+
+          \tmmu->pgtbl_ops = alloc_io_pgtable_ops(ARM_MALI_LPAE, &mmu->pgtbl_cfg,
+          \t\t\t\t\t      mmu);
+          \tif (!mmu->pgtbl_ops) {
+          \t\tkfree(mmu);
+          \t\treturn ERR_PTR(-EINVAL);
+          \t}
+
+          \tkref_init(&mmu->refcount);
+
+          \treturn mmu;
+          }"""
+          new_ctx = """struct panfrost_mmu *panfrost_mmu_ctx_create(struct panfrost_device *pfdev)
+          {
+          \tstruct panfrost_mmu *mmu;
+          \tenum io_pgtable_fmt fmt;
+          \tint ret;
+
+          \tif (pfdev->comp->gpu_quirks & BIT(GPU_QUIRK_FORCE_AARCH64_PGTABLE)) {
+          \t\tif (!panfrost_has_hw_feature(pfdev, HW_FEATURE_AARCH64_MMU)) {
+          \t\t\tdev_err_once(pfdev->dev, "AARCH64_4K page table not supported\\n");
+          \t\t\treturn ERR_PTR(-EINVAL);
+          \t\t}
+          \t\tfmt = ARM_64_LPAE_S1;
+          \t} else {
+          \t\tfmt = ARM_MALI_LPAE;
+          \t}
+
+          \tmmu = kzalloc(sizeof(*mmu), GFP_KERNEL);
+          \tif (!mmu)
+          \t\treturn ERR_PTR(-ENOMEM);
+
+          \tmmu->pfdev = pfdev;
+          \tspin_lock_init(&mmu->mm_lock);
+
+          \t/* 4G enough for now. can be 48-bit */
+          \tdrm_mm_init(&mmu->mm, SZ_32M >> PAGE_SHIFT, (SZ_4G - SZ_32M) >> PAGE_SHIFT);
+          \tmmu->mm.color_adjust = panfrost_drm_mm_color_adjust;
+
+          \tINIT_LIST_HEAD(&mmu->list);
+          \tmmu->as = -1;
+
+          \tmmu->pgtbl_cfg = (struct io_pgtable_cfg) {
+          \t\t.pgsize_bitmap\t= SZ_4K | SZ_2M,
+          \t\t.ias\t\t= FIELD_GET(0xff, pfdev->features.mmu_features),
+          \t\t.oas\t\t= FIELD_GET(0xff00, pfdev->features.mmu_features),
+          \t\t.coherent_walk\t= pfdev->coherent,
+          \t\t.tlb\t\t= &mmu_tlb_ops,
+          \t\t.iommu_dev\t= pfdev->dev,
+          \t};
+
+          \tmmu->pgtbl_ops = alloc_io_pgtable_ops(fmt, &mmu->pgtbl_cfg, mmu);
+          \tif (!mmu->pgtbl_ops) {
+          \t\tkfree(mmu);
+          \t\treturn ERR_PTR(-EINVAL);
+          \t}
+
+          \tret = panfrost_mmu_cfg_init(mmu, fmt);
+          \tif (ret) {
+          \t\tfree_io_pgtable_ops(mmu->pgtbl_ops);
+          \t\tkfree(mmu);
+          \t\treturn ERR_PTR(ret);
+          \t}
+
+          \tdev_info_once(pfdev->dev, "MMU fmt=%d ias=%u oas=%u transcfg=0x%llx memattr=0x%llx\\n",
+          \t\t      fmt, mmu->pgtbl_cfg.ias, mmu->pgtbl_cfg.oas,
+          \t\t      mmu->cfg.transcfg, mmu->cfg.memattr);
+
+          \tkref_init(&mmu->refcount);
+
+          \treturn mmu;
+          }"""
+          assert old_ctx in pmmu, "panfrost_mmu.c ctx_create anchor not found!"
+          pmmu = pmmu.replace(old_ctx, new_ctx, 1)
+          open(pmmu_path, "w", encoding="utf-8").write(pmmu)
+          print("[patch] Backported Collabora AARCH64_4K + IOMMU_CACHE + AS_TRANSCFG to panfrost_mmu.c")
+
+          # 4f. panfrost_device.c: MT6789 Helio G200 boost (1.1GHz@0.90V) + ACP disable (0x10001290 |= BIT(9))
+          #     + MFG_TOP_CONFIG (0x13fbf000) CG/timestamp init + bus_clock toggle on runtime PM suspend/resume!
           dev_path = "src/kernel-6.12/drivers/gpu/drm/panfrost/panfrost_device.c"
           dev = open(dev_path, "r", encoding="utf-8").read()
           if "#include <linux/of.h>" not in dev:
-              dev = dev.replace("#include <linux/clk.h>", "#include <linux/clk.h>\n#include <linux/of.h>\n#include <linux/moduleparam.h>", 1)
+              dev = dev.replace("#include <linux/clk.h>", "#include <linux/clk.h>\n#include <linux/io.h>\n#include <linux/of.h>\n#include <linux/moduleparam.h>", 1)
           param_anchor = "static int panfrost_reset_init(struct panfrost_device *pfdev)"
           assert param_anchor in dev, "panfrost_device.c reset_init anchor not found!"
           dev = dev.replace(param_anchor, '''static unsigned int mt6789_gpu_mhz = 1100;
           module_param(mt6789_gpu_mhz, uint, 0444);
           static unsigned int mt6789_gpu_mv = 900;
           module_param(mt6789_gpu_mv, uint, 0444);
+
+          static void panfrost_mt6789_mfg_hw_init(struct panfrost_device *pfdev)
+          {
+          \tu32 val;
+
+          \tif (!of_device_is_compatible(pfdev->dev->of_node, "mediatek,mt6789-mali"))
+          \t\treturn;
+
+          \tif (!pfdev->mt6789_infracfg_ao)
+          \t\tpfdev->mt6789_infracfg_ao = devm_ioremap(pfdev->dev, 0x10001000, 0x1000);
+          \tif (!pfdev->mt6789_mfg_top)
+          \t\tpfdev->mt6789_mfg_top = devm_ioremap(pfdev->dev, 0x13fbf000, 0x1000);
+
+          \t/* gpufreq_mt6789 __gpufreq_init_acp(): disable GPU ACP on INFRACFG_AO + 0x290[9] */
+          \tif (pfdev->mt6789_infracfg_ao) {
+          \t\tu32 old_acp = readl(pfdev->mt6789_infracfg_ao + 0x290);
+          \t\tu32 new_acp = old_acp | BIT(9);
+          \t\twritel(new_acp, pfdev->mt6789_infracfg_ao + 0x290);
+          \t\tdev_info_once(pfdev->dev, "MT6789 ACP init: infracfg_ao+0x290 0x%08x -> 0x%08x (readback 0x%08x)\\n",
+          \t\t\t      old_acp, new_acp, readl(pfdev->mt6789_infracfg_ao + 0x290));
+          \t}
+
+          \t/* gpufreq_mt6789 __gpufreq_external_cg_control() + __gpufreq_set_timestamp() */
+          \tif (pfdev->mt6789_mfg_top) {
+          \t\tval = readl(pfdev->mt6789_mfg_top + 0x20);
+          \t\tval |= BIT(22) | BIT(23) | BIT(24) | BIT(25);
+          \t\twritel(val, pfdev->mt6789_mfg_top + 0x20);
+
+          \t\tval = readl(pfdev->mt6789_mfg_top + 0xB0);
+          \t\tval &= ~(BIT(10) | BIT(9) | BIT(8));
+          \t\tval |= BIT(19);
+          \t\twritel(val, pfdev->mt6789_mfg_top + 0xB0);
+
+          \t\tval = readl(pfdev->mt6789_mfg_top + 0xB4);
+          \t\tval |= BIT(4);
+          \t\twritel(val, pfdev->mt6789_mfg_top + 0xB4);
+
+          \t\tval = readl(pfdev->mt6789_mfg_top + 0x24);
+          \t\tval |= BIT(0);
+          \t\twritel(val, pfdev->mt6789_mfg_top + 0x24);
+
+          \t\tval = readl(pfdev->mt6789_mfg_top + 0xF60);
+          \t\tval |= BIT(0);
+          \t\twritel(val, pfdev->mt6789_mfg_top + 0xF60);
+
+          \t\twritel(0x00000003, pfdev->mt6789_mfg_top + 0x130);
+          \t\tdev_info_once(pfdev->dev, "MT6789 MFG_TOP_CONFIG init done (0x20=0x%x 0x24=0x%x 0xB0=0x%x 0xB4=0x%x)\\n",
+          \t\t\t      readl(pfdev->mt6789_mfg_top + 0x20),
+          \t\t\t      readl(pfdev->mt6789_mfg_top + 0x24),
+          \t\t\t      readl(pfdev->mt6789_mfg_top + 0xB0),
+          \t\t\t      readl(pfdev->mt6789_mfg_top + 0xB4));
+          \t}
+          }
 
           ''' + param_anchor, 1)
           old_bus = '''\tif (pfdev->bus_clock) {
@@ -191,77 +617,74 @@ jobs:
           \t\tif (err)
           \t\t\tgoto out_pm_domain;
           \t}
+          \tpanfrost_mt6789_mfg_hw_init(pfdev);
 
           \tpfdev->iomem = devm_platform_ioremap_resource(pfdev->pdev, 0);'''
           assert old_pm in dev, "panfrost_device.c pm_domain anchor not found!"
           dev = dev.replace(old_pm, new_pm, 1)
-          open(dev_path, "w", encoding="utf-8").write(dev)
-          print("[patch] Added MT6789 live-tunable 1.1GHz@0.90V G200 boost + deferred bus_clock in panfrost_device.c")
 
-          # 4c. Keep 100% of MT6789 Mali-G57 GPU buffers & MMU page tables in ZONE_DMA32 (< 4 GB Low RAM, 3.0 GB available!)
-          #     Eliminates MT6789 EMI MPU OOR_VIO (off 1fc=3) & Mali DATA_INVALID_FAULT on 8 GB RAM devices!
-          pgpu_path = "src/kernel-6.12/drivers/gpu/drm/panfrost/panfrost_gpu.c"
-          pgpu = open(pgpu_path, "r", encoding="utf-8").read()
-          if "#include <linux/of.h>" not in pgpu:
-              pgpu = pgpu.replace("#include <linux/dma-mapping.h>", "#include <linux/dma-mapping.h>\n#include <linux/of.h>", 1)
-          old_dma = '''\terr = dma_set_mask_and_coherent(pfdev->dev,
-          \t\tDMA_BIT_MASK(FIELD_GET(0xff00, pfdev->features.mmu_features)));'''
-          new_dma = '''\terr = dma_set_mask_and_coherent(pfdev->dev,
-          \t\tof_device_is_compatible(pfdev->dev->of_node, "mediatek,mt6789-mali") ?
-          \t\tDMA_BIT_MASK(32) :
-          \t\tDMA_BIT_MASK(FIELD_GET(0xff00, pfdev->features.mmu_features)));'''
-          assert old_dma in pgpu, "panfrost_gpu.c dma_set_mask anchor not found!"
-          pgpu = pgpu.replace(old_dma, new_dma, 1)
-          open(pgpu_path, "w", encoding="utf-8").write(pgpu)
-
-          pgem_path = "src/kernel-6.12/drivers/gpu/drm/panfrost/panfrost_gem.c"
-          pgem = open(pgem_path, "r", encoding="utf-8").read()
-          if "#include <linux/of.h>" not in pgem:
-              pgem = pgem.replace("#include <linux/dma-mapping.h>", "#include <linux/dma-mapping.h>\n#include <linux/of.h>\n#include <linux/pagemap.h>", 1)
-          old_pgem = '''\tshmem = drm_gem_shmem_create(dev, size);
-          \tif (IS_ERR(shmem))
-          \t\treturn ERR_CAST(shmem);'''
-          new_pgem = '''\tshmem = drm_gem_shmem_create(dev, size);
-          \tif (IS_ERR(shmem))
-          \t\treturn ERR_CAST(shmem);
-          \tif (of_device_is_compatible(dev->dev->of_node, "mediatek,mt6789-mali") &&
-          \t    shmem->base.filp)
-          \t\tmapping_set_gfp_mask(shmem->base.filp->f_mapping,
-          \t\t\t\t     GFP_USER | __GFP_DMA32);'''
-          assert old_pgem in pgem, "panfrost_gem.c drm_gem_shmem_create anchor not found!"
-          pgem = pgem.replace(old_pgem, new_pgem, 1)
-          open(pgem_path, "w", encoding="utf-8").write(pgem)
-
-          pmmu_path = "src/kernel-6.12/drivers/gpu/drm/panfrost/panfrost_mmu.c"
-          pmmu = open(pmmu_path, "r", encoding="utf-8").read()
-          if "#include <linux/of.h>" not in pmmu:
-              pmmu = pmmu.replace("#include <linux/dma-mapping.h>", "#include <linux/dma-mapping.h>\n#include <linux/of.h>", 1)
-          mmu_ctx_anchor = "struct panfrost_mmu *panfrost_mmu_ctx_create(struct panfrost_device *pfdev)"
-          assert mmu_ctx_anchor in pmmu, "panfrost_mmu.c ctx_create anchor not found!"
-          pmmu = pmmu.replace(mmu_ctx_anchor, '''static void *panfrost_mt6789_pgtable_alloc(void *cookie, size_t size, gfp_t gfp)
+          old_rpm = '''static int panfrost_device_runtime_resume(struct device *dev)
           {
-          \treturn (void *)__get_free_pages(gfp | __GFP_DMA32 | __GFP_ZERO, get_order(size));
+          \tstruct panfrost_device *pfdev = dev_get_drvdata(dev);
+
+          \tpanfrost_device_reset(pfdev);
+          \tpanfrost_devfreq_resume(pfdev);
+
+          \treturn 0;
           }
 
-          static void panfrost_mt6789_pgtable_free(void *cookie, void *pages, size_t size)
+          static int panfrost_device_runtime_suspend(struct device *dev)
           {
-          \tfree_pages((unsigned long)pages, get_order(size));
-          }
+          \tstruct panfrost_device *pfdev = dev_get_drvdata(dev);
 
-          ''' + mmu_ctx_anchor, 1)
-          old_pgtbl = '''\tmmu->pgtbl_ops = alloc_io_pgtable_ops(ARM_MALI_LPAE, &mmu->pgtbl_cfg,
-          \t\t\t\t\t      mmu);'''
-          new_pgtbl = '''\tif (of_device_is_compatible(pfdev->dev->of_node, "mediatek,mt6789-mali")) {
-          \t\tmmu->pgtbl_cfg.alloc = panfrost_mt6789_pgtable_alloc;
-          \t\tmmu->pgtbl_cfg.free = panfrost_mt6789_pgtable_free;
+          \tif (!panfrost_job_is_idle(pfdev))
+          \t\treturn -EBUSY;
+
+          \tpanfrost_devfreq_suspend(pfdev);
+          \tpanfrost_job_suspend_irq(pfdev);
+          \tpanfrost_mmu_suspend_irq(pfdev);
+          \tpanfrost_gpu_suspend_irq(pfdev);
+          \tpanfrost_gpu_power_off(pfdev);
+
+          \treturn 0;
+          }'''
+          new_rpm = '''static int panfrost_device_runtime_resume(struct device *dev)
+          {
+          \tstruct panfrost_device *pfdev = dev_get_drvdata(dev);
+
+          \tif (of_device_is_compatible(pfdev->dev->of_node, "mediatek,mt6789-mali")) {
+          \t\tif (pfdev->bus_clock)
+          \t\t\tclk_prepare_enable(pfdev->bus_clock);
+          \t\tpanfrost_mt6789_mfg_hw_init(pfdev);
           \t}
+          \tpanfrost_device_reset(pfdev);
+          \tpanfrost_devfreq_resume(pfdev);
 
-          \tmmu->pgtbl_ops = alloc_io_pgtable_ops(ARM_MALI_LPAE, &mmu->pgtbl_cfg,
-          \t\t\t\t\t      mmu);'''
-          assert old_pgtbl in pmmu, "panfrost_mmu.c alloc_io_pgtable_ops anchor not found!"
-          pmmu = pmmu.replace(old_pgtbl, new_pgtbl, 1)
-          open(pmmu_path, "w", encoding="utf-8").write(pmmu)
-          print("[patch] Forced ZONE_DMA32 (<4GB) for MT6789 Panfrost BOs + MMU page tables (fixes EMI MPU OOR_VIO!)")
+          \treturn 0;
+          }
+
+          static int panfrost_device_runtime_suspend(struct device *dev)
+          {
+          \tstruct panfrost_device *pfdev = dev_get_drvdata(dev);
+
+          \tif (!panfrost_job_is_idle(pfdev))
+          \t\treturn -EBUSY;
+
+          \tpanfrost_devfreq_suspend(pfdev);
+          \tpanfrost_job_suspend_irq(pfdev);
+          \tpanfrost_mmu_suspend_irq(pfdev);
+          \tpanfrost_gpu_suspend_irq(pfdev);
+          \tpanfrost_gpu_power_off(pfdev);
+          \tif (of_device_is_compatible(pfdev->dev->of_node, "mediatek,mt6789-mali") &&
+          \t    pfdev->bus_clock)
+          \t\tclk_disable_unprepare(pfdev->bus_clock);
+
+          \treturn 0;
+          }'''
+          assert old_rpm in dev, "panfrost_device.c runtime PM anchor not found!"
+          dev = dev.replace(old_rpm, new_rpm, 1)
+          open(dev_path, "w", encoding="utf-8").write(dev)
+          print("[patch] Added MT6789 G200 boost + ACP/MFG_TOP_CONFIG init + runtime PM bus_clock in panfrost_device.c")
 
           # 5. Guard fuel_gauge_set_fake_soh in hq_fg_class.c under CONFIG_HUAQIN_SOH2_SUPPORT
           fg_path = "src/kernel_device_modules-6.12/drivers/power/supply/hq_chg/charger_class/hq_fg_class.c"
@@ -325,11 +748,8 @@ jobs:
           old_dumb = "mtk_gem = mtk_drm_gem_create(dev, args->size, false);"
           assert old_dumb in gem, "mtk_drm_gem.c dumb_create anchor not found!"
           gem = gem.replace(old_dumb, "mtk_gem = mtk_drm_gem_create(dev, args->size, true);", 1)
-          old_gfp = "\t\t\t\tGFP_KERNEL, mtk_gem->dma_attrs, __func__,"
-          assert old_gfp in gem, "mtk_drm_gem.c GFP_KERNEL anchor not found!"
-          gem = gem.replace(old_gfp, "\t\t\t\tGFP_KERNEL | __GFP_DMA32, mtk_gem->dma_attrs, __func__,", 1)
           open(gem_path, "w", encoding="utf-8").write(gem)
-          print("[patch] Enabled alloc_kmap + .vmap + GFP_DMA32 in mtk_drm_gem.c")
+          print("[patch] Enabled alloc_kmap + .vmap in mtk_drm_gem.c")
 
           drm_drv_path = "src/kernel_device_modules-6.12/drivers/gpu/drm/mediatek/mediatek_v2/v1/mtk_drm_drv.c"
           ddrv = open(drm_drv_path, "r", encoding="utf-8").read()
@@ -470,6 +890,33 @@ jobs:
           """
               open(ccci_main_path, "w", encoding="utf-8").write(cmain)
               print("[patch] Exported weak get_smem_phy_start_addr() fallback in ccci_util_lib_main.c")
+
+          # 9. Decouple SCP ultrasound & Elliptic ultrasound from MT6789 AFE + mt6789-mt6366 machine driver
+          #    (prevents mtk_scp_ultra_pcm_new() panic & elliptic_ultrasound CFI crash, unlocking clean Stereo SmartPA Audio!)
+          for apath in [
+              "src/kernel_device_modules-6.12/sound/soc/mediatek/mt6789/mt6789-mt6366.c",
+              "src/kernel_device_modules-6.12/sound/soc/mediatek/mt6789/mt6789-afe-pcm.c",
+              "src/kernel_device_modules-6.12/sound/soc/mediatek/mt6789/mt6789-misc-control.c",
+          ]:
+              atxt = open(apath, "r", encoding="utf-8").read()
+              atxt_new = atxt.replace(
+                  "#if IS_ENABLED(CONFIG_MTK_ULTRASND_PROXIMITY)",
+                  "#if 0 /* disabled for Linux dualboot: no SCP ultrasound */",
+              )
+              assert atxt_new != atxt, f"CONFIG_MTK_ULTRASND_PROXIMITY anchor not found in {apath}!"
+              open(apath, "w", encoding="utf-8").write(atxt_new)
+              print(f"[patch] Disabled CONFIG_MTK_ULTRASND_PROXIMITY in {apath}")
+
+          abzl_path = "src/kernel_device_modules-6.12/sound/soc/mediatek/mt6789/BUILD.bazel"
+          abzl = open(abzl_path, "r", encoding="utf-8").read()
+          for drop_dep in [
+              '        "//kernel_device_modules-{}/sound/soc/mediatek/ultrasound/ultra_scp:snd-soc-mtk-scp-ultra".format(kernel_version),\n',
+              '\t"//kernel_device_modules-{}/drivers/misc/mediatek/elliptic:elliptic-ultrasound".format(kernel_version),\n',
+          ]:
+              assert drop_dep in abzl, f"BUILD.bazel dep not found: {drop_dep!r}"
+              abzl = abzl.replace(drop_dep, "")
+          open(abzl_path, "w", encoding="utf-8").write(abzl)
+          print("[patch] Removed snd-soc-mtk-scp-ultra & elliptic-ultrasound from mt6789/BUILD.bazel")
           PY
 
       - name: Configure Linux 6.12.30 (GKI + MGK + Tanzanite Linux/Halium fragment)
@@ -682,7 +1129,10 @@ jobs:
             "$KOUT/mod_stage/lib/modules/$KVER/extra/bt_drv_6858.ko" \
             "$KOUT/mod_stage/lib/modules/$KVER/extra/bt_drv_6895.ko" \
             "$KOUT/mod_stage/lib/modules/$KVER/extra/ufs-mediatek-mod.ko" \
-            "$KOUT/mod_stage/lib/modules/$KVER/extra/ffa_v11.ko"
+            "$KOUT/mod_stage/lib/modules/$KVER/extra/ffa_v11.ko" \
+            "$KOUT/mod_stage/lib/modules/$KVER/extra/elliptic_ultrasound.ko" \
+            "$KOUT/mod_stage/lib/modules/$KVER/extra/snd-soc-mtk-scp-ultra.ko" \
+            "$KOUT/mod_stage/lib/modules/$KVER/extra/mtk-scp-ultra.ko"
           llvm-strip --strip-debug "$KOUT/mod_stage/lib/modules/$KVER/extra/"*.ko 2>/dev/null || true
           depmod -b "$KOUT/mod_stage" "$KVER" || true
 
