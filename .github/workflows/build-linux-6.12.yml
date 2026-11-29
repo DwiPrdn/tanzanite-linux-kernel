@@ -1586,8 +1586,16 @@ jobs:
           #if IS_ENABLED(CONFIG_HUAQIN_SOFT_ITERM_SUPPORT)"""
           assert old_soft_hdr in hqmh, "hq_charger_manager.h soft_term_status anchor not found!"
           hqmh = hqmh.replace(old_soft_hdr, new_soft_hdr, 1)
+          old_xm_hdr = """#if IS_ENABLED(CONFIG_XM_CHG_ANIMATION)
+          \tint xm_outdoor_current;
+          \tint apdo_max;
+          #endif"""
+          new_xm_hdr = """\tint xm_outdoor_current;
+          \tint apdo_max;"""
+          assert old_xm_hdr in hqmh, "hq_charger_manager.h xm_outdoor_current anchor not found!"
+          hqmh = hqmh.replace(old_xm_hdr, new_xm_hdr, 1)
           open(hqmh_path, "w", encoding="utf-8").write(hqmh)
-          print("[patch] Exposed soft_term_status unconditionally in hq_charger_manager.h")
+          print("[patch] Exposed soft_term_status, xm_outdoor_current & apdo_max unconditionally in hq_charger_manager.h")
           PY
 
       - name: Configure Linux 6.12.30 (GKI + MGK + Tanzanite Linux/Halium fragment)
