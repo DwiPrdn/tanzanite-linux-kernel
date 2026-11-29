@@ -750,14 +750,24 @@ jobs:
           };"""
           assert old_gem_funcs in gem, "mtk_drm_gem.c object_funcs anchor not found!"
           gem = gem.replace(old_gem_funcs, new_gem_funcs, 1)
-          # Avoid double-mmap & double-put now that drm_gem_mmap_obj() invokes obj->funcs->mmap directly
-          old_mmap_err = """\tret = dma_mmap_attrs(mtk_smmu_get_shared_device(priv->dma_dev), vma,
+          # Set VM_IO|VM_DONTEXPAND|VM_DONTDUMP + writecombine pgprot inside obj->funcs->mmap
+          # (prevents drm_gem_mmap_obj WARN_ON(!(vma->vm_flags & VM_DONTEXPAND))) & avoid double-put on error
+          old_mmap_err = """\tvm_flags_clear(vma, VM_PFNMAP);
+          \tvma->vm_pgoff = 0;
+
+          \tret = dma_mmap_attrs(mtk_smmu_get_shared_device(priv->dma_dev), vma,
           \t\t\tmtk_gem->cookie, mtk_gem->dma_addr, obj->size, mtk_gem->dma_attrs);
           \tif (ret)
           \t\tdrm_gem_vm_close(vma);
 
           \treturn ret;"""
-          new_mmap_err = """\tret = dma_mmap_attrs(mtk_smmu_get_shared_device(priv->dma_dev), vma,
+          new_mmap_err = """\tvm_flags_clear(vma, VM_PFNMAP);
+          \tvm_flags_set(vma, VM_IO | VM_DONTEXPAND | VM_DONTDUMP);
+          \tvma->vm_page_prot = pgprot_writecombine(vm_get_page_prot(vma->vm_flags));
+          \tvma->vm_page_prot = pgprot_decrypted(vma->vm_page_prot);
+          \tvma->vm_pgoff = 0;
+
+          \tret = dma_mmap_attrs(mtk_smmu_get_shared_device(priv->dma_dev), vma,
           \t\t\tmtk_gem->cookie, mtk_gem->dma_addr, obj->size, mtk_gem->dma_attrs);
           \treturn ret;"""
           assert old_mmap_err in gem, "mtk_drm_gem.c mmap err anchor not found!"
@@ -997,7 +1007,7 @@ jobs:
           ddrv = ddrv.replace(fops_anchor, fops_anchor + "\n#ifdef CONFIG_DRM_FBDEV_EMULATION\n\t.fbdev_probe = mtk_linux_fbdev_probe,\n#endif", 1)
           reg_anchor = "\tret = drm_dev_register(drm, 0);\n\tif (ret < 0)\n\t\tgoto err_deinit;\n\n\tmtk_layering_rule_init(drm);"
           assert reg_anchor in ddrv, "mtk_drm_drv.c drm_dev_register anchor not found!"
-          ddrv = ddrv.replace(reg_anchor, reg_anchor + "\n\t{\n\t\textern void mtk_drm_crtc_suspend(struct drm_crtc *crtc);\n\t\tif (private->lateinit.worker)\n\t\t\tkthread_flush_work(&private->lateinit.work);\n\t\tif (private->crtc[0] && to_mtk_crtc(private->crtc[0])->enabled)\n\t\t\tmtk_drm_crtc_suspend(private->crtc[0]);\n\t}\n\tdrm_fbdev_client_setup(drm, NULL);", 1)
+          ddrv = ddrv.replace(reg_anchor, reg_anchor + "\n\tif (private->lateinit.worker)\n\t\tkthread_flush_work(&private->lateinit.work);\n\tdrm_fbdev_client_setup(drm, NULL);\n\tdrm_atomic_helper_shutdown(drm);\n\tdrm_fb_helper_lastclose(drm);", 1)
           open(drm_drv_path, "w", encoding="utf-8").write(ddrv)
           print("[patch] Added explicit+implicit fence sync, serialized LK->120Hz handoff, and /dev/fb0 fbdev in mtk_drm_drv.c")
 
@@ -1023,11 +1033,16 @@ jobs:
           # 7a. Restore brightness instead of 0x00, 0x00 during lcm_panel_fhd120_init & lcm_panel_fhd60_init
           old_bl_zero = "\tlcm_dcs_write_seq_static(ctx, 0x51, 0x00, 0x00);"
           new_bl_restore = """\t{
-          \t\tunsigned int init_bl = last_bl_level ? last_bl_level : 0x0400;
+          \t\tunsigned int init_bl = (last_bl_level > 0 && last_bl_level <= 2047) ? last_bl_level : 0x0600;
           \t\tlcm_dcs_write_seq(ctx, 0x51, (u8)((init_bl >> 8) & 0x0F), (u8)(init_bl & 0xFF));
           \t}"""
           assert panel.count(old_bl_zero) == 2, f"Expected 2 occurrences of 0x51 zeroing, got {panel.count(old_bl_zero)}"
           panel = panel.replace(old_bl_zero, new_bl_restore)
+
+          # Prevent brightness=2048 from wrapping to 0 (black screen) when crossing NORMAL_MAX_BRIGHTNESS=2047
+          old_hbm_sub = "\t\tlevel = level - (NORMAL_MAX_BRIGHTNESS + 1);"
+          assert old_hbm_sub in panel, "panel HBM brightness sub anchor not found!"
+          panel = panel.replace(old_hbm_sub, "\t\tlevel = level - NORMAL_MAX_BRIGHTNESS;", 1)
 
           # 7b. Default lcm_panel_init fallback to 120Hz
           old_pinit_sw = """\tswitch (ctx->pmode_id) {
