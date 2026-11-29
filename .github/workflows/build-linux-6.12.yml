@@ -1594,8 +1594,22 @@ jobs:
           \tint apdo_max;"""
           assert old_xm_hdr in hqmh, "hq_charger_manager.h xm_outdoor_current anchor not found!"
           hqmh = hqmh.replace(old_xm_hdr, new_xm_hdr, 1)
+          old_auth_hdr = """#if IS_ENABLED(CONFIG_HUAQIN_USE_AUTH_CYCLE_COUNT)
+          \tstruct mutex update_auth_param_lock;
+          \tstruct delayed_work update_fg_raw_soh_work;
+          \tstruct delayed_work update_fg_cycle_work;
+           \tint fg_cycle;
+          \tint new_fg_cycle;
+          #endif"""
+          new_auth_hdr = """\tstruct mutex update_auth_param_lock;
+          \tstruct delayed_work update_fg_raw_soh_work;
+          \tstruct delayed_work update_fg_cycle_work;
+          \tint fg_cycle;
+          \tint new_fg_cycle;"""
+          assert old_auth_hdr in hqmh, "hq_charger_manager.h auth cycle fields anchor not found!"
+          hqmh = hqmh.replace(old_auth_hdr, new_auth_hdr, 1)
           open(hqmh_path, "w", encoding="utf-8").write(hqmh)
-          print("[patch] Exposed soft_term_status, xm_outdoor_current & apdo_max unconditionally in hq_charger_manager.h")
+          print("[patch] Exposed soft_term_status, xm_outdoor_current, apdo_max & auth cycle fields unconditionally in hq_charger_manager.h")
           PY
 
       - name: Configure Linux 6.12.30 (GKI + MGK + Tanzanite Linux/Halium fragment)
