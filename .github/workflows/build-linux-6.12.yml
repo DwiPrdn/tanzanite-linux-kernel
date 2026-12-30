@@ -1829,33 +1829,49 @@ jobs:
           open(leds_path, "w", encoding="utf-8").write(leds)
           print("[patch] Added /sys/class/backlight/lcd-backlight bridge to leds-mtk.c")
 
-          # 14. Fix reboot bootloader / recovery via syscon-reboot-mode:
-          #     Raise mtk_wdt restart priority (200 > PSCI 129) and clear IRQ/DUAL bits before WDT_SWRST
-          #     so WDT_NONRST_REG2 (0x10007024 = 0x03 bootloader) survives warm reset into MTK LK!
-          wdt_path = "src/kernel_device_modules-6.12/drivers/watchdog/mtk_wdt.c"
-          wdt = open(wdt_path, "r", encoding="utf-8").read()
-          old_wdt_prio = "\twatchdog_set_restart_priority(&mtk_wdt->wdt_dev, 128);"
-          new_wdt_prio = "\twatchdog_set_restart_priority(&mtk_wdt->wdt_dev, 200);"
-          assert old_wdt_prio in wdt, "mtk_wdt.c restart priority anchor not found!"
-          wdt = wdt.replace(old_wdt_prio, new_wdt_prio, 1)
-          old_wdt_rst = """\twhile (1) {
-          \t\twritel(WDT_SWRST_KEY, wdt_base + WDT_SWRST);
-          \t\tmdelay(5);
-          \t}"""
-          new_wdt_rst = """\t{
-          \t\tu32 reg = readl(wdt_base + WDT_MODE);
-          \t\treg &= ~(WDT_MODE_IRQ_EN | WDT_MODE_DUAL_EN);
-          \t\treg |= (WDT_MODE_EN | WDT_MODE_EXRST_EN | WDT_MODE_KEY);
-          \t\twritel(reg, wdt_base + WDT_MODE);
+          # 14. Fix Use-After-Free in mt6789-mt6366.c (analog_usb_typec_event_setup):
+          #     Stock code allocates g_usbc_priv with devm_kzalloc & registers &g_usbc_priv->psy_nb on type_c_port0
+          #     BEFORE devm_snd_soc_register_card() returns -EPROBE_DEFER (-517)! On defer, devm frees & zeros
+          #     g_usbc_priv while psy_nb stays linked in tcp_dev->evt_nh -> kCFI crash at 0xfffffffffffffffc on
+          #     the first Type-C attach event! Move setup to run ONLY AFTER devm_snd_soc_register_card() succeeds!
+          snd_path = "src/kernel_device_modules-6.12/sound/soc/mediatek/mt6789/mt6789-mt6366.c"
+          snd = open(snd_path, "r", encoding="utf-8").read()
+          old_snd_err = """err_data:
+          \tdevm_kfree(&platform_device->dev, g_usbc_priv);
+          \treturn rc;"""
+          new_snd_err = """err_data:
+          \tdevm_kfree(&platform_device->dev, g_usbc_priv);
+          \tg_usbc_priv = NULL;
+          \treturn rc;"""
+          assert old_snd_err in snd, "mt6789-mt6366.c err_data anchor not found!"
+          snd = snd.replace(old_snd_err, new_snd_err, 1)
+
+          old_snd_call = """\t// O6 code for HQFEAT-103936 by wangjiaxiang5 at 2025/06/27 start
+          \tdev_info(&pdev->dev,"%s xql analog usb typeC event setup fail. ret:%d\\n", __func__, ret);
+          \tret = analog_usb_typec_event_setup(pdev);
+          \tif (ret) {
+          \t\tdev_err(&pdev->dev,"%s analog usb typeC event setup fail. ret:%d\\n", __func__, ret);
           \t}
-          \twhile (1) {
-          \t\twritel(WDT_SWRST_KEY, wdt_base + WDT_SWRST);
-          \t\tmdelay(5);
+          \t// O6 code for HQFEAT-103936 by wangjiaxiang5 at 2025/06/27 end
+          \tret = devm_snd_soc_register_card(&pdev->dev, card);"""
+          new_snd_call = """\tret = devm_snd_soc_register_card(&pdev->dev, card);"""
+          assert old_snd_call in snd, "mt6789-mt6366.c analog_usb_typec_event_setup call anchor not found!"
+          snd = snd.replace(old_snd_call, new_snd_call, 1)
+
+          old_snd_ok = """\telse {
+          \t\tdev_info(&pdev->dev, "%s snd_soc_register_card success\\n",
+          \t\t\t__func__);
           \t}"""
-          assert old_wdt_rst in wdt, "mtk_wdt.c mtk_wdt_restart anchor not found!"
-          wdt = wdt.replace(old_wdt_rst, new_wdt_rst, 1)
-          open(wdt_path, "w", encoding="utf-8").write(wdt)
-          print("[patch] Raised mtk_wdt restart priority (200) for syscon-reboot-mode bootloader/recovery")
+          new_snd_ok = """\telse {
+          \t\tdev_info(&pdev->dev, "%s snd_soc_register_card success\\n",
+          \t\t\t__func__);
+          \t\tif (analog_usb_typec_event_setup(pdev))
+          \t\t\tdev_err(&pdev->dev, "%s analog usb typeC event setup fail\\n", __func__);
+          \t}"""
+          assert old_snd_ok in snd, "mt6789-mt6366.c snd_soc_register_card success anchor not found!"
+          snd = snd.replace(old_snd_ok, new_snd_ok, 1)
+          open(snd_path, "w", encoding="utf-8").write(snd)
+          print("[patch] Fixed UAF dangling TCPC notifier on -EPROBE_DEFER in mt6789-mt6366.c")
           PY
 
       - name: Configure Linux 6.12.30 (GKI + MGK + Tanzanite Linux/Halium fragment)
