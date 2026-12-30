@@ -2038,8 +2038,9 @@ jobs:
           assert old_vcu_cmdq in vcub, "mtk-vcu BUILD.bazel cmdq-sec-drv anchor not found!"
           vcub = vcub.replace(old_vcu_cmdq, "")
           old_sec_heap_dep = '        "//kernel_device_modules-{}/drivers/dma-buf/heaps:mtk_sec_heap".format(kernel_version),\n'
+          new_sys_heap_dep = '        "//kernel_device_modules-{}/drivers/dma-buf/heaps:system_heap".format(kernel_version),\n'
           assert old_sec_heap_dep in vcub, "mtk-vcu BUILD.bazel mtk_sec_heap anchor not found!"
-          vcub = vcub.replace(old_sec_heap_dep, "")
+          vcub = vcub.replace(old_sec_heap_dep, new_sys_heap_dep)
           open(vcub_path, "w", encoding="utf-8").write(vcub)
 
           vutil_path = "src/kernel_device_modules-6.12/drivers/media/platform/mtk-vcodec/mtk_vcodec_util.h"
