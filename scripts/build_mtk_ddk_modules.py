@@ -140,6 +140,11 @@ SEED_MODULES = [
     "wmt_chrdev_wifi",
     "wlan_drv_gen4m_6789",
     "bt_drv_connac1x",
+    # Hardware Video Codec (MT6789 VCU + V4L2 M2M VDEC/VENC)
+    "mtk-vcodec-common",
+    "mtk-vcu",
+    "mtk-vcodec-dec",
+    "mtk-vcodec-enc",
 ]
 
 

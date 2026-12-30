@@ -2001,6 +2001,64 @@ jobs:
           gg = gg.replace(old_gg_reg, new_gg_reg, 1)
           open(gauge_path, "w", encoding="utf-8").write(gg)
           print("[patch] Added crash-proof /sys/class/power_supply/battery to mt6358-gauge.c")
+
+          # 28. MT6789 Hardware Video Codec (mtk-vcu + mtk-vcodec-dec/enc):
+          #     - Switch vcp_status_v2 -> vcp_status (matches active MT6789 vcp_status.ko symbol CRCs)
+          #     - Disable CMDQ_SEC_SUPPORT in mtk_vcu.h & mtk_vcu.c (no DRM/SVP cmdq-sec-drv needed on Linux desktop)
+          #     - Disable MTK_THERMAL_THROTTLE in mtk_vcodec_util.h (avoids pulling thermal_interface -> mtk_gpufreq_wrapper / mediatek-drm)
+          vcuh_path = "src/kernel_device_modules-6.12/drivers/media/platform/mtk-vcu/mtk_vcu.h"
+          vcuh = open(vcuh_path, "r", encoding="utf-8").read()
+          old_cmdq_sec = "#if IS_ENABLED(CONFIG_MTK_IOMMU_MISC_SECURE)\n#define CMDQ_SEC_SUPPORT\n#endif"
+          new_cmdq_sec = "#if 0 /* Disabled on tanzanite Linux desktop: no cmdq-sec-drv needed */\n#define CMDQ_SEC_SUPPORT\n#endif"
+          assert old_cmdq_sec in vcuh, "mtk_vcu.h CMDQ_SEC_SUPPORT anchor not found!"
+          vcuh = vcuh.replace(old_cmdq_sec, new_cmdq_sec, 1)
+          open(vcuh_path, "w", encoding="utf-8").write(vcuh)
+
+          vcuc_path = "src/kernel_device_modules-6.12/drivers/media/platform/mtk-vcu/mtk_vcu.c"
+          vcuc = open(vcuc_path, "r", encoding="utf-8").read()
+          old_sec_mbox = """\tif (vcu->gce_th_num[VCU_VENC] > 0)
+          \t\tvcu->clt_venc_sec[0] =
+          \t\t\tcmdq_mbox_create(dev, vcu->gce_th_num[VCU_VDEC] + vcu->gce_th_num[VCU_VENC]);"""
+          new_sec_mbox = """#ifdef CMDQ_SEC_SUPPORT
+          \tif (vcu->gce_th_num[VCU_VENC] > 0)
+          \t\tvcu->clt_venc_sec[0] =
+          \t\t\tcmdq_mbox_create(dev, vcu->gce_th_num[VCU_VDEC] + vcu->gce_th_num[VCU_VENC]);
+          #endif"""
+          assert old_sec_mbox in vcuc, "mtk_vcu.c clt_venc_sec anchor not found!"
+          vcuc = vcuc.replace(old_sec_mbox, new_sec_mbox, 1)
+          open(vcuc_path, "w", encoding="utf-8").write(vcuc)
+
+          vcub_path = "src/kernel_device_modules-6.12/drivers/media/platform/mtk-vcu/BUILD.bazel"
+          vcub = open(vcub_path, "r", encoding="utf-8").read()
+          assert "vcp/rv_v2:vcp_status_v2_headers" in vcub, "mtk-vcu BUILD.bazel vcp_status_v2_headers anchor not found!"
+          assert "vcp/rv_v2:vcp_status_v2\"" in vcub, "mtk-vcu BUILD.bazel vcp_status_v2 anchor not found!"
+          vcub = vcub.replace("vcp/rv_v2:vcp_status_v2_headers", "vcp/rv:vcp_status_headers")
+          vcub = vcub.replace("vcp/rv_v2:vcp_status_v2\"", "vcp/rv:vcp_status\"")
+          old_vcu_cmdq = '        "//kernel_device_modules-{}/drivers/misc/mediatek/cmdq/mailbox:cmdq-sec-drv".format(kernel_version),\n'
+          assert old_vcu_cmdq in vcub, "mtk-vcu BUILD.bazel cmdq-sec-drv anchor not found!"
+          vcub = vcub.replace(old_vcu_cmdq, "")
+          open(vcub_path, "w", encoding="utf-8").write(vcub)
+
+          vutil_path = "src/kernel_device_modules-6.12/drivers/media/platform/mtk-vcodec/mtk_vcodec_util.h"
+          vutil = open(vutil_path, "r", encoding="utf-8").read()
+          old_therm = "#if IS_ENABLED(CONFIG_MTK_THERMAL_INTERFACE)\n#define MTK_THERMAL_THROTTLE\n#endif"
+          new_therm = "#if 0 /* Disabled on tanzanite Linux desktop: avoids thermal_interface -> mtk_gpufreq_wrapper */\n#define MTK_THERMAL_THROTTLE\n#endif"
+          assert old_therm in vutil, "mtk_vcodec_util.h MTK_THERMAL_THROTTLE anchor not found!"
+          vutil = vutil.replace(old_therm, new_therm, 1)
+          open(vutil_path, "w", encoding="utf-8").write(vutil)
+
+          vcb_path = "src/kernel_device_modules-6.12/drivers/media/platform/mtk-vcodec/BUILD.bazel"
+          vcb = open(vcb_path, "r", encoding="utf-8").read()
+          assert "vcp/rv_v2:vcp_status_v2_headers" in vcb, "mtk-vcodec BUILD.bazel vcp_status_v2_headers anchor not found!"
+          assert "vcp/rv_v2:vcp_status_v2\"" in vcb, "mtk-vcodec BUILD.bazel vcp_status_v2 anchor not found!"
+          vcb = vcb.replace("vcp/rv_v2:vcp_status_v2_headers", "vcp/rv:vcp_status_headers")
+          vcb = vcb.replace("vcp/rv_v2:vcp_status_v2\"", "vcp/rv:vcp_status\"")
+          old_th_hdr = '        "//kernel_device_modules-{}/drivers/thermal/mediatek:thermal_headers".format(kernel_version),\n'
+          old_th_ko = '        "//kernel_device_modules-{}/drivers/thermal/mediatek:thermal_interface".format(kernel_version),\n'
+          assert old_th_hdr in vcb and old_th_ko in vcb, "mtk-vcodec BUILD.bazel thermal anchor not found!"
+          vcb = vcb.replace(old_th_hdr, "").replace(old_th_ko, "")
+          open(vcb_path, "w", encoding="utf-8").write(vcb)
+          print("[patch] Configured mtk-vcu & mtk-vcodec-dec/enc for MT6789 Linux desktop (vcp_status, no cmdq-sec/thermal_interface)")
           PY
 
       - name: Configure Linux 6.12.30 (GKI + MGK + Tanzanite Linux/Halium fragment)
