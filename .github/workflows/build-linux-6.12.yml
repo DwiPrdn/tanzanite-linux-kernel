@@ -1872,6 +1872,135 @@ jobs:
           snd = snd.replace(old_snd_ok, new_snd_ok, 1)
           open(snd_path, "w", encoding="utf-8").write(snd)
           print("[patch] Fixed UAF dangling TCPC notifier on -EPROBE_DEFER in mt6789-mt6366.c")
+
+          # 15. Native Linux /sys/class/power_supply/battery in mt6358-gauge.c for UPower / GNOME Top Bar Battery %!
+          #     Exposes a clean, crash-proof POWER_SUPPLY_TYPE_BATTERY alongside mtk-gauge using live PMIC VBAT/IBAT/TEMP
+          #     with 75mOhm IR-compensated 4.45V Li-Po OCV SOC curve (5500 mAh tanzanite cell).
+          gauge_path = "src/kernel_device_modules-6.12/drivers/power/supply/mt6358-gauge.c"
+          gg = open(gauge_path, "r", encoding="utf-8").read()
+          old_gg_props = "static enum power_supply_property gauge_properties[] = {"
+          new_gg_props = """static enum power_supply_property tanzanite_batt_props[] = {
+          \tPOWER_SUPPLY_PROP_STATUS,
+          \tPOWER_SUPPLY_PROP_PRESENT,
+          \tPOWER_SUPPLY_PROP_CAPACITY,
+          \tPOWER_SUPPLY_PROP_VOLTAGE_NOW,
+          \tPOWER_SUPPLY_PROP_CURRENT_NOW,
+          \tPOWER_SUPPLY_PROP_TEMP,
+          \tPOWER_SUPPLY_PROP_HEALTH,
+          \tPOWER_SUPPLY_PROP_TECHNOLOGY,
+          \tPOWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
+          \tPOWER_SUPPLY_PROP_CHARGE_FULL,
+          \tPOWER_SUPPLY_PROP_CHARGE_NOW,
+          \tPOWER_SUPPLY_PROP_SCOPE,
+          };
+
+          static int tanzanite_ocv_to_soc(int vbat_mv, int ibat_ma)
+          {
+          \tstatic const int ocv_mv[]  = { 3400, 3580, 3680, 3760, 3840, 3960, 4120, 4280, 4390 };
+          \tstatic const int ocv_soc[] = {    1,    5,   15,   30,   50,   70,   85,   95,  100 };
+          \tint ocv = vbat_mv - (ibat_ma * 75) / 1000;
+          \tint k;
+
+          \tif (ocv <= ocv_mv[0])
+          \t\treturn ocv_soc[0];
+          \tfor (k = 1; k < ARRAY_SIZE(ocv_mv); k++) {
+          \t\tif (ocv <= ocv_mv[k])
+          \t\t\treturn ocv_soc[k - 1] + (ocv - ocv_mv[k - 1]) *
+          \t\t\t\t(ocv_soc[k] - ocv_soc[k - 1]) / (ocv_mv[k] - ocv_mv[k - 1]);
+          \t}
+          \treturn 100;
+          }
+
+          static int tanzanite_batt_get_property(struct power_supply *psy,
+          \tenum power_supply_property psp, union power_supply_propval *val)
+          {
+          \tstruct mtk_gauge *gauge = power_supply_get_drvdata(psy);
+          \tint vbat_mv = 3850, ibat_01ma = 0, ibat_ma = 0, soc;
+
+          \tif (gauge && gauge->gm && !gauge->gm->disableGM30) {
+          \t\tint v = gauge_get_int_property(gauge->gm, GAUGE_PROP_BATTERY_VOLTAGE);
+          \t\tif (v > 2500 && v < 5000)
+          \t\t\tvbat_mv = v;
+          \t\tif (gauge_get_property(gauge->gm, GAUGE_PROP_BATTERY_CURRENT, &ibat_01ma))
+          \t\t\tibat_01ma = gauge->gm->ibat;
+          \t\tibat_ma = ibat_01ma / 10;
+          \t}
+          \tsoc = tanzanite_ocv_to_soc(vbat_mv, ibat_ma);
+
+          \tswitch (psp) {
+          \tcase POWER_SUPPLY_PROP_STATUS:
+          \t\tif (vbat_mv >= 4380 && ibat_ma >= 0 && ibat_ma < 120)
+          \t\t\tval->intval = POWER_SUPPLY_STATUS_FULL;
+          \t\telse if (ibat_ma > 20)
+          \t\t\tval->intval = POWER_SUPPLY_STATUS_CHARGING;
+          \t\telse
+          \t\t\tval->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+          \t\treturn 0;
+          \tcase POWER_SUPPLY_PROP_PRESENT:
+          \t\tval->intval = 1;
+          \t\treturn 0;
+          \tcase POWER_SUPPLY_PROP_CAPACITY:
+          \t\tval->intval = soc;
+          \t\treturn 0;
+          \tcase POWER_SUPPLY_PROP_VOLTAGE_NOW:
+          \t\tval->intval = vbat_mv * 1000;
+          \t\treturn 0;
+          \tcase POWER_SUPPLY_PROP_CURRENT_NOW:
+          \t\tval->intval = ibat_01ma * 100;
+          \t\treturn 0;
+          \tcase POWER_SUPPLY_PROP_TEMP:
+          \t\tval->intval = (gauge && gauge->gm) ? (gauge->gm->battery_temp * 10) : 250;
+          \t\treturn 0;
+          \tcase POWER_SUPPLY_PROP_HEALTH:
+          \t\tval->intval = POWER_SUPPLY_HEALTH_GOOD;
+          \t\treturn 0;
+          \tcase POWER_SUPPLY_PROP_TECHNOLOGY:
+          \t\tval->intval = POWER_SUPPLY_TECHNOLOGY_LIPO;
+          \t\treturn 0;
+          \tcase POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+          \tcase POWER_SUPPLY_PROP_CHARGE_FULL:
+          \t\tval->intval = 5500000;
+          \t\treturn 0;
+          \tcase POWER_SUPPLY_PROP_CHARGE_NOW:
+          \t\tval->intval = soc * 55000;
+          \t\treturn 0;
+          \tcase POWER_SUPPLY_PROP_SCOPE:
+          \t\tval->intval = POWER_SUPPLY_SCOPE_SYSTEM;
+          \t\treturn 0;
+          \tdefault:
+          \t\treturn -EINVAL;
+          \t}
+          }
+
+          static const struct power_supply_desc tanzanite_batt_desc = {
+          \t.name = "battery",
+          \t.type = POWER_SUPPLY_TYPE_BATTERY,
+          \t.properties = tanzanite_batt_props,
+          \t.num_properties = ARRAY_SIZE(tanzanite_batt_props),
+          \t.get_property = tanzanite_batt_get_property,
+          };
+
+          """ + old_gg_props
+          assert old_gg_props in gg, "mt6358-gauge.c gauge_properties anchor not found!"
+          gg = gg.replace(old_gg_props, new_gg_props, 1)
+
+          old_gg_reg = """\tgauge->psy = power_supply_register(&pdev->dev, &gauge->psy_desc,
+          \t\t\t&gauge->psy_cfg);"""
+          new_gg_reg = """\tgauge->psy = power_supply_register(&pdev->dev, &gauge->psy_desc,
+          \t\t\t&gauge->psy_cfg);
+          \t{
+          \t\tstruct power_supply_config batt_cfg = { .drv_data = gauge };
+          \t\tstruct power_supply *batt_psy = devm_power_supply_register(&pdev->dev,
+          \t\t\t&tanzanite_batt_desc, &batt_cfg);
+          \t\tif (IS_ERR(batt_psy))
+          \t\t\tdev_warn(&pdev->dev, "tanzanite battery psy register failed: %ld\\n", PTR_ERR(batt_psy));
+          \t\telse
+          \t\t\tdev_info(&pdev->dev, "Registered /sys/class/power_supply/battery for Linux UPower/GNOME!\\n");
+          \t}"""
+          assert old_gg_reg in gg, "mt6358-gauge.c power_supply_register anchor not found!"
+          gg = gg.replace(old_gg_reg, new_gg_reg, 1)
+          open(gauge_path, "w", encoding="utf-8").write(gg)
+          print("[patch] Added crash-proof /sys/class/power_supply/battery to mt6358-gauge.c")
           PY
 
       - name: Configure Linux 6.12.30 (GKI + MGK + Tanzanite Linux/Halium fragment)
