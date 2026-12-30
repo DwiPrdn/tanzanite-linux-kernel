@@ -145,6 +145,11 @@ SEED_MODULES = [
     "mtk-vcu",
     "mtk-vcodec-dec",
     "mtk-vcodec-enc",
+    # Cellular Modem / SIM Card (MT6789 ECCCI + CCIF + DPMAIF)
+    "ccci_md_all",
+    "ccci_ccif",
+    "ccci_dpmaif",
+    "ccci_fsm_scp",
 ]
 
 
@@ -199,6 +204,7 @@ class BazelCollector:
         self.kconfig = kconfig
         self.modules = {}   # canonical_label -> dict
         self.headers = {}   # canonical_label -> dict
+        self.filegroups = {} # canonical_label -> dict
         self.bzl_cache = {}
         self.parse_errors = []
 
@@ -291,6 +297,17 @@ class BazelCollector:
             entry["label"] = lbl
             self.headers[lbl] = entry
 
+        def _register_filegroup(name=None, srcs=None, **kw):
+            if not name:
+                return
+            lbl = f"//{pkg_rel}:{name}" if pkg_rel else f"//:{name}"
+            self.filegroups[lbl] = {
+                "name": name,
+                "pkg": pkg_rel,
+                "pkg_dir": pkg_dir,
+                "srcs": list(srcs) if isinstance(srcs, (list, tuple)) else [],
+            }
+
         def _config_setting(name=None, define_values=None, flag_values=None, **kw):
             if name:
                 vals = {}
@@ -321,7 +338,7 @@ class BazelCollector:
             "ddk_headers": _register_hdr,
             "config_setting": _config_setting,
             "package": _noop,
-            "filegroup": _noop,
+            "filegroup": _register_filegroup,
             "exports_files": _noop,
             "genrule": _noop,
             "alias": _noop,
@@ -512,11 +529,11 @@ def resolve_includes(target: dict, collector: BazelCollector, ksrc: str, dmod: s
     return inc_dirs
 
 
-def collect_sources(target: dict, kconfig: dict) -> list:
-    srcs = []
+def collect_sources(target: dict, kconfig: dict, collector: BazelCollector = None) -> list:
+    raw_srcs = []
     for s in target.get("srcs") or []:
         if isinstance(s, str):
-            srcs.append(s)
+            raw_srcs.append(s)
 
     cond = target.get("conditional_srcs") or {}
     if isinstance(cond, dict):
@@ -535,10 +552,25 @@ def collect_sources(target: dict, kconfig: dict) -> list:
             if picked:
                 for s in picked:
                     if isinstance(s, str):
-                        srcs.append(s)
+                        raw_srcs.append(s)
+
+    # Expand Bazel filegroup(...) labels into relative paths from target["pkg_dir"]
+    pkg_dir = target["pkg_dir"]
+    srcs = []
+    for s in raw_srcs:
+        if collector is not None and (s.startswith("//") or s.startswith(":")):
+            flbl = canonical_label(s, target["pkg"])
+            fg = collector.filegroups.get(flbl)
+            if fg:
+                for fs in fg.get("srcs") or []:
+                    if isinstance(fs, str):
+                        abs_f = os.path.join(fg["pkg_dir"], fs.lstrip(":"))
+                        if os.path.isfile(abs_f):
+                            srcs.append(os.path.relpath(abs_f, pkg_dir))
+                continue
+        srcs.append(s)
 
     # Filter to real existing .c / .S files inside pkg_dir (skip headers, :dummy.c, etc.)
-    pkg_dir = target["pkg_dir"]
     out = []
     seen = set()
     for s in srcs:
@@ -674,7 +706,7 @@ def main():
 
     for idx, lbl in enumerate(ordered, 1):
         info = collector.modules[lbl]
-        srcs = collect_sources(info, kconfig)
+        srcs = collect_sources(info, kconfig, collector)
         if not srcs:
             skipped.append((lbl, "no enabled .c sources"))
             continue

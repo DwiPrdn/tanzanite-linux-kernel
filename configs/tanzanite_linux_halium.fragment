@@ -1,5 +1,6 @@
-# Linux 6.12.30 + Halium / Droidian / Ubuntu 26.04 Dualboot Fragment for Redmi Note 14 4G (tanzanite / MT6789)
-CONFIG_LOCALVERSION="-tanzanite-linux"
+# Linux 6.12.30 Desktop Dualboot Fragment for Redmi Note 14 4G (tanzanite / MT6789)
+CONFIG_LOCALVERSION="-1-generic-aarch64"
+# CONFIG_LOCALVERSION_AUTO is not set
 
 # --- Systemd, LXC / Halium, Containers & Standard Linux Rootfs ---
 CONFIG_SYSVIPC=y

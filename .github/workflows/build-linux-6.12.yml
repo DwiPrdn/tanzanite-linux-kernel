@@ -1240,16 +1240,27 @@ jobs:
           open(panel_path, "w", encoding="utf-8").write(panel)
           print("[patch] Patched panel-o7-38-0c-0a-dsc-vdo.c: native 120Hz preferred, auto-backlight restore, vrefresh pmode sync, ESD off")
 
-          # 8. Export get_smem_phy_start_addr() fallback in ccci_util_lib_main.c (which already includes
-          #    ccci_util_lib_main.h -> mt-plat/mtk_ccci_common.h, avoiding ccci_util_dummy.c prototype clash
-          #    and producing exact CONFIG_MODVERSIONS CRC!) -> unblocks BOTH Audio & WiFi/BT!
+          # 8. Export get_smem_phy_start_addr() with a dynamic callback hook in ccci_util_lib_main.c:
+          #    - Keeps Audio & WiFi/BT working even before ccci_md_all.ko is loaded (fallback 0)
+          #    - Avoids duplicate EXPORT_SYMBOL clash when ccci_md_all.ko loads & registers real SMEM lookup!
           ccci_main_path = "src/kernel_device_modules-6.12/drivers/misc/mediatek/ccci_util/ccci_util_lib_main.c"
           cmain = open(ccci_main_path, "r", encoding="utf-8").read()
           if "get_smem_phy_start_addr" not in cmain:
               cmain = cmain + """
 
-          phys_addr_t __weak get_smem_phy_start_addr(int id, enum SMEM_USER_ID user_id, int *size_o)
+          typedef phys_addr_t (*ccci_smem_phy_cb_t)(int id, enum SMEM_USER_ID user_id, int *size_o);
+          static ccci_smem_phy_cb_t g_ccci_smem_phy_cb;
+
+          void ccci_register_smem_phy_cb(ccci_smem_phy_cb_t cb)
           {
+          \tg_ccci_smem_phy_cb = cb;
+          }
+          EXPORT_SYMBOL(ccci_register_smem_phy_cb);
+
+          phys_addr_t get_smem_phy_start_addr(int id, enum SMEM_USER_ID user_id, int *size_o)
+          {
+          \tif (g_ccci_smem_phy_cb)
+          \t\treturn g_ccci_smem_phy_cb(id, user_id, size_o);
           \tif (size_o)
           \t\t*size_o = 0;
           \treturn 0;
@@ -1257,7 +1268,7 @@ jobs:
           EXPORT_SYMBOL(get_smem_phy_start_addr);
           """
               open(ccci_main_path, "w", encoding="utf-8").write(cmain)
-              print("[patch] Exported weak get_smem_phy_start_addr() fallback in ccci_util_lib_main.c")
+              print("[patch] Exported hookable get_smem_phy_start_addr() + ccci_register_smem_phy_cb() in ccci_util_lib_main.c")
 
           # 9. Decouple SCP ultrasound & Elliptic ultrasound from MT6789 AFE + mt6789-mt6366 machine driver
           #    (prevents mtk_scp_ultra_pcm_new() panic & elliptic_ultrasound CFI crash, unlocking clean Stereo SmartPA Audio!)
@@ -2361,12 +2372,60 @@ jobs:
               assert old_s in txt, f"{rel_p} dmabuf_to_secure_handle anchor not found!"
               open(fp, "w", encoding="utf-8").write(txt.replace(old_s, new_s, 1))
           print("[patch] Configured mtk-vcu & mtk-vcodec-dec/enc for MT6789 Linux desktop (vcp_status, no cmdq-sec/thermal/mtk_sec_heap)")
+
+          # 29. Enable MT6789 Cellular Modem / SIM Card (eccci: ccci_md_all, ccci_ccif, ccci_dpmaif, ccci_fsm_scp):
+          #     - Drop unused mediatek-drm from eccci/BUILD.bazel ko_deps (0 references in eccci/)
+          #     - Wire port_smem.c get_smem_phy_start_addr into ccci_util_lib's callback hook so
+          #       ccci_md_all.ko loads cleanly with zero duplicate EXPORT_SYMBOL clash!
+          eccci_bzl_path = "src/kernel_device_modules-6.12/drivers/misc/mediatek/eccci/BUILD.bazel"
+          eccci_bzl = open(eccci_bzl_path, "r", encoding="utf-8").read()
+          old_eccci_drm = '\t\t"//kernel_device_modules-{}/drivers/gpu/drm/mediatek/mediatek_v2:mediatek-drm".format(kernel_version),\n'
+          assert old_eccci_drm in eccci_bzl, "eccci BUILD.bazel mediatek-drm anchor not found!"
+          eccci_bzl = eccci_bzl.replace(old_eccci_drm, "", 1)
+          open(eccci_bzl_path, "w", encoding="utf-8").write(eccci_bzl)
+
+          psmem_path = "src/kernel_device_modules-6.12/drivers/misc/mediatek/eccci/port/port_smem.c"
+          psmem = open(psmem_path, "r", encoding="utf-8").read()
+          old_psmem_fn = "phys_addr_t get_smem_phy_start_addr(int id, enum SMEM_USER_ID user_id, int *size_o)"
+          old_psmem_exp = "EXPORT_SYMBOL(get_smem_phy_start_addr);"
+          assert old_psmem_fn in psmem and old_psmem_exp in psmem, "port_smem.c get_smem_phy_start_addr anchor not found!"
+          psmem = psmem.replace(old_psmem_fn, "phys_addr_t ccci_md_get_smem_phy_start_addr(int id, enum SMEM_USER_ID user_id, int *size_o)", 1)
+          psmem = psmem.replace(old_psmem_exp, "/* Wired via ccci_register_smem_phy_cb() in ccci_core.c */", 1)
+          open(psmem_path, "w", encoding="utf-8").write(psmem)
+
+          ccore_path = "src/kernel_device_modules-6.12/drivers/misc/mediatek/eccci/ccci_core.c"
+          ccore = open(ccore_path, "r", encoding="utf-8").read()
+          old_ccore_init = """int ccci_init(void)
+          {
+          \tCCCI_INIT_LOG(-1, CORE, "ccci core init\\n");
+          \tdev_class = class_create("ccci_node");
+          \tccci_subsys_bm_init();
+          \treturn 0;
+          }"""
+          new_ccore_init = """extern phys_addr_t ccci_md_get_smem_phy_start_addr(int id, enum SMEM_USER_ID user_id, int *size_o);
+          extern void ccci_register_smem_phy_cb(phys_addr_t (*cb)(int, enum SMEM_USER_ID, int *));
+
+          int ccci_init(void)
+          {
+          \tCCCI_INIT_LOG(-1, CORE, "ccci core init\\n");
+          \tdev_class = class_create("ccci_node");
+          \tccci_subsys_bm_init();
+          \tccci_register_smem_phy_cb(ccci_md_get_smem_phy_start_addr);
+          \treturn 0;
+          }"""
+          assert old_ccore_init in ccore, "ccci_core.c ccci_init anchor not found!"
+          ccore = ccore.replace(old_ccore_init, new_ccore_init, 1)
+          open(ccore_path, "w", encoding="utf-8").write(ccore)
+          print("[patch] Configured eccci (ccci_md_all/ccci_ccif/ccci_dpmaif/ccci_fsm_scp) cleanly with hookable SMEM callback")
           PY
 
       - name: Configure Linux 6.12.30 (GKI + MGK + Tanzanite Linux/Halium fragment)
         run: |
           set -e
           mkdir -p out
+          # Prevent scripts/setlocalversion from appending -g<hash>-dirty so uname -r is cleanly 6.12.30-1-generic-aarch64
+          : > src/kernel-6.12/.scmversion
+          : > out/.scmversion
           cd src/kernel-6.12
           export ARCH=arm64
           export SUBARCH=arm64
@@ -2610,6 +2669,37 @@ jobs:
 
           cp initramfs/init "$KOUT/initramfs_root/init"
           chmod 0755 "$KOUT/initramfs_root/init"
+
+          # Compile tiny static ARM64 Volume-Up (KEY_VOLUMEUP=115) hardware state checker for initramfs boot selector
+          cat > "$KOUT/check_volup.c" <<'CEOF'
+          #include <fcntl.h>
+          #include <linux/input.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <sys/ioctl.h>
+          #include <unistd.h>
+          int main(void) {
+              char path[64];
+              unsigned char bits[(KEY_MAX + 7) / 8];
+              for (int i = 0; i < 16; i++) {
+                  snprintf(path, sizeof(path), "/dev/input/event%d", i);
+                  int fd = open(path, O_RDONLY | O_NONBLOCK);
+                  if (fd < 0) continue;
+                  memset(bits, 0, sizeof(bits));
+                  if (ioctl(fd, EVIOCGKEY(sizeof(bits)), bits) >= 0) {
+                      if (bits[KEY_VOLUMEUP / 8] & (1 << (KEY_VOLUMEUP % 8))) {
+                          close(fd);
+                          return 0;
+                      }
+                  }
+                  close(fd);
+              }
+              return 1;
+          }
+          CEOF
+          aarch64-linux-gnu-gcc -static -Os "$KOUT/check_volup.c" -o "$KOUT/initramfs_root/bin/check_volup"
+          chmod 0755 "$KOUT/initramfs_root/bin/check_volup"
+          file "$KOUT/initramfs_root/bin/check_volup"
 
           # Pack generic Linux initramfs for boot_b.img
           (cd "$KOUT/initramfs_root" && find . -print0 | cpio --null -ov --format=newc | gzip -9 > "$KOUT/initramfs.cpio.gz")

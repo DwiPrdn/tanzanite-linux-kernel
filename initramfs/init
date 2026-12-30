@@ -30,6 +30,7 @@ if [ -d "/lib/modules/${KVER}" ]; then
         mtk_scpsys mtk_scpsys_mt6789 mtk_dvfsrc mtk_emi mtk_emibus_icc \
         mtk_dvfsrc_regulator mtk_dvfsrc_devfreq mtk_dvfsrc_start mediatek_cpufreq_hw \
         mtk_pmic_wrap mt6397 mt6358_regulator spmi_mtk_pmif regmap_spmi mtk_spmi_pmic \
+        mtk_pmic_keys mtk_kpd \
         i2c_mt65xx \
         blocktag cqhci mtk_mmc_dbg mtk_mmc ufs_mediatek \
         phy_generic phy_mtk_tphy musb_hdrc musb_main musb_boost extcon_mtk_usb \
@@ -88,37 +89,70 @@ try_switch_root() {
     return 1
 }
 
-# Wait briefly for UFS 'linux' partition first (fast path, up to 7s), then MicroSD fallback (up to 4s)
+# Check Volume-Up button (KEY_VOLUMEUP = 115) for MicroSD boot selector
+BOOT_SD_FIRST=0
+if [ -x /bin/check_volup ] && /bin/check_volup; then
+    BOOT_SD_FIRST=1
+    log "VOL+ detected early -> will boot MicroSD (/dev/mmcblk0p2) first!"
+fi
+
+# Wait briefly for UFS 'linux' partition and/or MicroSD
 log "Waiting for UFS (PARTNAME=linux) or MicroSD (/dev/mmcblk0p2)..."
 UFS_DEV=""
 for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
+    if [ "$BOOT_SD_FIRST" -eq 0 ] && [ -x /bin/check_volup ] && /bin/check_volup; then
+        BOOT_SD_FIRST=1
+        log "VOL+ detected during wait -> switching boot priority to MicroSD!"
+    fi
     UFS_DEV="$(find_ufs_linux || true)"
-    if [ -n "$UFS_DEV" ]; then
+    if [ "$BOOT_SD_FIRST" -eq 1 ] && { [ -b /dev/mmcblk0p2 ] || [ -b /dev/mmcblk1p2 ]; }; then
+        break
+    fi
+    if [ "$BOOT_SD_FIRST" -eq 0 ] && [ -n "$UFS_DEV" ]; then
         break
     fi
     sleep 0.5
 done
 
-if [ -n "$UFS_DEV" ]; then
-    try_switch_root "$UFS_DEV" "UFS"
+# One final Vol+ check right before mounting UFS
+if [ "$BOOT_SD_FIRST" -eq 0 ] && [ -x /bin/check_volup ] && /bin/check_volup; then
+    BOOT_SD_FIRST=1
+    log "VOL+ detected -> booting MicroSD (/dev/mmcblk0p2)!"
 fi
 
-# Fallback: MicroSD partition 2 (/dev/mmcblk0p2 or /dev/mmcblk1p2)
-SD_DEV=""
-for i in 1 2 3 4 5 6 7 8; do
-    if [ -b /dev/mmcblk0p2 ]; then
-        SD_DEV="/dev/mmcblk0p2"
-        break
-    fi
-    if [ -b /dev/mmcblk1p2 ]; then
-        SD_DEV="/dev/mmcblk1p2"
-        break
-    fi
-    sleep 0.5
-done
+find_sd_linux() {
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        if [ -b /dev/mmcblk0p2 ]; then
+            echo "/dev/mmcblk0p2"
+            return 0
+        fi
+        if [ -b /dev/mmcblk1p2 ]; then
+            echo "/dev/mmcblk1p2"
+            return 0
+        fi
+        sleep 0.5
+    done
+    return 1
+}
 
-if [ -n "$SD_DEV" ]; then
-    try_switch_root "$SD_DEV" "MicroSD"
+if [ "$BOOT_SD_FIRST" -eq 1 ]; then
+    SD_DEV="$(find_sd_linux || true)"
+    if [ -n "$SD_DEV" ]; then
+        try_switch_root "$SD_DEV" "MicroSD (Vol+)"
+    fi
+    log "Vol+ MicroSD boot failed or no SD rootfs -> falling back to UFS..."
+    [ -n "$UFS_DEV" ] || UFS_DEV="$(find_ufs_linux || true)"
+    if [ -n "$UFS_DEV" ]; then
+        try_switch_root "$UFS_DEV" "UFS (fallback)"
+    fi
+else
+    if [ -n "$UFS_DEV" ]; then
+        try_switch_root "$UFS_DEV" "UFS"
+    fi
+    SD_DEV="$(find_sd_linux || true)"
+    if [ -n "$SD_DEV" ]; then
+        try_switch_root "$SD_DEV" "MicroSD (fallback)"
+    fi
 fi
 
 log "No bootable UFS or MicroSD ext4 rootfs detected -> entering USB RNDIS rescue shell!"
