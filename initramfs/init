@@ -31,7 +31,7 @@ if [ -d "/lib/modules/${KVER}" ]; then
         mtk_dvfsrc_regulator mtk_dvfsrc_devfreq mtk_dvfsrc_start mediatek_cpufreq_hw \
         mtk_pmic_wrap mt6397 mt6358_regulator spmi_mtk_pmif regmap_spmi mtk_spmi_pmic \
         i2c_mt65xx \
-        blocktag cqhci mtk_mmc_dbg mtk_mmc \
+        blocktag cqhci mtk_mmc_dbg mtk_mmc ufs_mediatek \
         phy_generic phy_mtk_tphy musb_hdrc musb_main musb_boost extcon_mtk_usb \
         hwccf mtk_mminfra_util mtk_mmdvfs mtk_mmdvfs_v3 mtk_mmdvfs_debug \
         mtk_disp_notify drm_dma_helper drm_display_helper \
@@ -50,42 +50,78 @@ for r in /sys/class/usb_role/*/role; do
     [ -e "$r" ] && echo "device" > "$r" 2>/dev/null || true
 done
 
-# Wait briefly for MicroSD / block devices to settle
-log "Waiting for MicroSD (/dev/mmcblk0p2)..."
-ROOT_DEV=""
-for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
-    if [ -b /dev/mmcblk0p2 ]; then
-        ROOT_DEV="/dev/mmcblk0p2"
-        break
-    fi
-    if [ -b /dev/mmcblk1p2 ]; then
-        ROOT_DEV="/dev/mmcblk1p2"
-        break
-    fi
-    sleep 0.5
-done
+# Helper: locate UFS partition labeled 'linux' via sysfs uevent (PARTNAME=linux)
+find_ufs_linux() {
+    for ue in /sys/class/block/sd*/uevent; do
+        [ -r "$ue" ] || continue
+        if grep -q '^PARTNAME=linux$' "$ue" 2>/dev/null; then
+            devname=$(sed -n 's/^DEVNAME=//p' "$ue" | head -n 1)
+            if [ -n "$devname" ] && [ -b "/dev/${devname}" ]; then
+                echo "/dev/${devname}"
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
 
-# Try mounting Linux rootfs on MicroSD partition 2
-if [ -n "$ROOT_DEV" ]; then
-    log "Found MicroSD root candidate: ${ROOT_DEV}"
-    if mount -t ext4 -o rw,noatime "$ROOT_DEV" /newroot 2>/dev/null; then
+try_switch_root() {
+    dev="$1"
+    label="$2"
+    [ -b "$dev" ] || return 1
+    log "Trying ${label} root candidate: ${dev}"
+    if mount -t ext4 -o rw,noatime "$dev" /newroot 2>/dev/null; then
         for init_bin in /sbin/init /lib/systemd/systemd /usr/sbin/init /bin/sh; do
             if [ -x "/newroot${init_bin}" ]; then
-                log "Switching root to ${ROOT_DEV} (${init_bin})!"
+                log "Switching root to ${dev} (${label}, ${init_bin})!"
                 mount --move /dev /newroot/dev 2>/dev/null || true
                 mount --move /proc /newroot/proc 2>/dev/null || true
                 mount --move /sys /newroot/sys 2>/dev/null || true
                 exec switch_root /newroot "$init_bin"
             fi
         done
-        log "Mounted ${ROOT_DEV} but no /sbin/init found -> entering rescue shell."
+        log "Mounted ${dev} (${label}) but no /sbin/init found -> unmounting."
         umount /newroot 2>/dev/null || true
     else
-        log "Could not mount ${ROOT_DEV} as ext4 -> entering rescue shell."
+        log "Could not mount ${dev} (${label}) as ext4."
     fi
-else
-    log "No MicroSD ext4 rootfs (/dev/mmcblk0p2) detected -> entering USB RNDIS rescue shell!"
+    return 1
+}
+
+# Wait briefly for UFS 'linux' partition first (fast path, up to 7s), then MicroSD fallback (up to 4s)
+log "Waiting for UFS (PARTNAME=linux) or MicroSD (/dev/mmcblk0p2)..."
+UFS_DEV=""
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
+    UFS_DEV="$(find_ufs_linux || true)"
+    if [ -n "$UFS_DEV" ]; then
+        break
+    fi
+    sleep 0.5
+done
+
+if [ -n "$UFS_DEV" ]; then
+    try_switch_root "$UFS_DEV" "UFS"
 fi
+
+# Fallback: MicroSD partition 2 (/dev/mmcblk0p2 or /dev/mmcblk1p2)
+SD_DEV=""
+for i in 1 2 3 4 5 6 7 8; do
+    if [ -b /dev/mmcblk0p2 ]; then
+        SD_DEV="/dev/mmcblk0p2"
+        break
+    fi
+    if [ -b /dev/mmcblk1p2 ]; then
+        SD_DEV="/dev/mmcblk1p2"
+        break
+    fi
+    sleep 0.5
+done
+
+if [ -n "$SD_DEV" ]; then
+    try_switch_root "$SD_DEV" "MicroSD"
+fi
+
+log "No bootable UFS or MicroSD ext4 rootfs detected -> entering USB RNDIS rescue shell!"
 
 # Setup USB RNDIS network gadget (10.15.19.82) for instant PC debug / telnet
 setup_usb_rndis() {

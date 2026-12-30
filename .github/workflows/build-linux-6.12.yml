@@ -1359,6 +1359,10 @@ jobs:
           new_rtpd_set = "\t\t\tif (rpmd->chg_psy)\n\t\t\t\tpower_supply_set_property(rpmd->chg_psy,"
           assert old_rtpd_set in rtpd, "rt_pd_manager.c power_supply_set_property anchor not found!"
           rtpd = rtpd.replace(old_rtpd_set, new_rtpd_set)
+          old_rtpd_mux = "\t\ttypec_mux_set(rpmd->typec_port->mux, &state);"
+          new_rtpd_mux = "\t\t(void)state; /* tanzanite: skip stale Linux-5.10 struct typec_port->mux deref (no DP mux) */"
+          assert rtpd.count(old_rtpd_mux) == 3, f"rt_pd_manager.c typec_mux_set count mismatch: {rtpd.count(old_rtpd_mux)}"
+          rtpd = rtpd.replace(old_rtpd_mux, new_rtpd_mux)
           old_rtpd_ok = """\tplatform_set_drvdata(pdev, rpmd);
           \tdev_info(rpmd->dev, "%s OK!!\\n", __func__);"""
           new_rtpd_ok = """\tplatform_set_drvdata(pdev, rpmd);
@@ -1388,8 +1392,26 @@ jobs:
           \tret = tcpci_init(tcpc, false);"""
           assert old_irq_en in tc_core, "tcpci_core.c tcpci_init anchor not found!"
           tc_core = tc_core.replace(old_irq_en, new_irq_en, 1)
+          old_unreg = """int unregister_tcp_dev_notifier(struct tcpc_device *tcp_dev,
+          \t\t\t\tstruct notifier_block *nb, uint8_t flags)
+          {
+          \tint i = 0, ret = 0;"""
+          new_unreg = """int unregister_tcp_dev_notifier(struct tcpc_device *tcp_dev,
+          \t\t\t\tstruct notifier_block *nb, uint8_t flags)
+          {
+          \tint i = 0, ret = 0;
+
+          \tif (!tcp_dev || !nb)
+          \t\treturn -EINVAL;"""
+          old_unreg_crlf = old_unreg.replace("\n", "\r\n")
+          if old_unreg_crlf in tc_core:
+              tc_core = tc_core.replace(old_unreg_crlf, new_unreg.replace("\n", "\r\n"), 1)
+          elif old_unreg in tc_core:
+              tc_core = tc_core.replace(old_unreg, new_unreg, 1)
+          else:
+              raise AssertionError("tcpci_core.c unregister_tcp_dev_notifier anchor not found!")
           open(tcpci_core_path, "w", encoding="utf-8").write(tc_core)
-          print("[patch] Made tcpc_device_irq_enable() idempotent in tcpci_core.c")
+          print("[patch] Made tcpc_device_irq_enable() idempotent & guarded NULL tcp_dev in unregister_tcp_dev_notifier()")
 
           # 10c. Patch extcon-mtk-usb.c to defer probe until type_c_port0 exists, always honor Type-C SNK/SRC,
           #      and sync initial Type-C attach state immediately on registration!
@@ -2127,7 +2149,7 @@ jobs:
             --tags_offset 0x07c80000 \
             --dtb_offset 0x07c80000 \
             --dtb "$KOUT/dtbs/mt6789-dttable.img" \
-            --vendor_cmdline "bootopt=64S3,32N2,64N2 console=tty0 quiet splash loglevel=3 plymouth.ignore-serial-consoles" \
+            --vendor_cmdline "bootopt=64S3,32N2,64N2 console=tty0 quiet splash loglevel=3 plymouth.ignore-serial-consoles deferred_probe_timeout=3" \
             --vendor_ramdisk "$KOUT/vendor_ramdisk.cpio.gz" \
             --vendor_boot "$KOUT/dist/vendor_boot_b.img"
 
