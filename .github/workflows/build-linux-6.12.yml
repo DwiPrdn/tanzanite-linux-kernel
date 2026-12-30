@@ -1359,8 +1359,37 @@ jobs:
           new_rtpd_set = "\t\t\tif (rpmd->chg_psy)\n\t\t\t\tpower_supply_set_property(rpmd->chg_psy,"
           assert old_rtpd_set in rtpd, "rt_pd_manager.c power_supply_set_property anchor not found!"
           rtpd = rtpd.replace(old_rtpd_set, new_rtpd_set)
+          old_rtpd_ok = """\tplatform_set_drvdata(pdev, rpmd);
+          \tdev_info(rpmd->dev, "%s OK!!\\n", __func__);"""
+          new_rtpd_ok = """\tplatform_set_drvdata(pdev, rpmd);
+          \t/* Linux dualboot: tcpci_late_sync often runs before udev loads tcpc_sc660x, leaving IRQ masked!
+          \t * Enable TCPC IRQ & start Type-C DRP state machine right here once all notifiers are registered. */
+          \ttcpc_device_irq_enable(rpmd->tcpc);
+          \tdev_info(rpmd->dev, "%s OK!!\\n", __func__);"""
+          assert old_rtpd_ok in rtpd, "rt_pd_manager.c OK anchor not found!"
+          rtpd = rtpd.replace(old_rtpd_ok, new_rtpd_ok, 1)
           open(rtpd_path, "w", encoding="utf-8").write(rtpd)
-          print("[patch] Patched rt_pd_manager.c for Huaqin primary_chg 5V OTG boost & optional usb psy")
+          print("[patch] Patched rt_pd_manager.c for Huaqin primary_chg 5V OTG boost, optional usb psy & tcpc_device_irq_enable")
+
+          # 10b2. Make tcpc_device_irq_enable() idempotent in tcpci_core.c so both tcpci_late_sync & rt_pd_manager can call it safely!
+          tcpci_core_path = "src/kernel_device_modules-6.12/drivers/misc/hq_typec/tcpc/tcpci_core.c"
+          tc_core = open(tcpci_core_path, "r", encoding="utf-8").read()
+          old_irq_en = """\ttcpci_lock_typec(tcpc);
+          \tret = tcpci_init(tcpc, false);"""
+          new_irq_en = """\t{
+          \t\tstatic struct tcpc_device *s_irq_enabled_tcpc;
+          \t\ttcpci_lock_typec(tcpc);
+          \t\tif (s_irq_enabled_tcpc == tcpc) {
+          \t\t\ttcpci_unlock_typec(tcpc);
+          \t\t\treturn 0;
+          \t\t}
+          \t\ts_irq_enabled_tcpc = tcpc;
+          \t}
+          \tret = tcpci_init(tcpc, false);"""
+          assert old_irq_en in tc_core, "tcpci_core.c tcpci_init anchor not found!"
+          tc_core = tc_core.replace(old_irq_en, new_irq_en, 1)
+          open(tcpci_core_path, "w", encoding="utf-8").write(tc_core)
+          print("[patch] Made tcpc_device_irq_enable() idempotent in tcpci_core.c")
 
           # 10c. Patch extcon-mtk-usb.c to defer probe until type_c_port0 exists, always honor Type-C SNK/SRC,
           #      and sync initial Type-C attach state immediately on registration!
