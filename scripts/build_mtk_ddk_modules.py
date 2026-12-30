@@ -809,7 +809,7 @@ def main():
             res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             built_ko = os.path.join(pkg_dir, f"{mod_stem}.ko")
             if res.returncode == 0 and os.path.isfile(built_ko):
-                shutil.copy2(built_ko, os.path.join(out_ko_dir, f"{mod_stem}.ko"))
+                shutil.copy2(built_ko, os.path.join(out_ko_dir, f"{os.path.basename(mod_stem)}.ko"))
                 # Merge Module.symvers into accumulated symvers (skip vcp_status_v2 so active vcp_status wins)
                 mod_sym = os.path.join(pkg_dir, "Module.symvers")
                 if mod_stem != "vcp_status_v2" and os.path.isfile(mod_sym):
