@@ -2037,6 +2037,9 @@ jobs:
           old_vcu_cmdq = '        "//kernel_device_modules-{}/drivers/misc/mediatek/cmdq/mailbox:cmdq-sec-drv".format(kernel_version),\n'
           assert old_vcu_cmdq in vcub, "mtk-vcu BUILD.bazel cmdq-sec-drv anchor not found!"
           vcub = vcub.replace(old_vcu_cmdq, "")
+          old_sec_heap_dep = '        "//kernel_device_modules-{}/drivers/dma-buf/heaps:mtk_sec_heap".format(kernel_version),\n'
+          assert old_sec_heap_dep in vcub, "mtk-vcu BUILD.bazel mtk_sec_heap anchor not found!"
+          vcub = vcub.replace(old_sec_heap_dep, "")
           open(vcub_path, "w", encoding="utf-8").write(vcub)
 
           vutil_path = "src/kernel_device_modules-6.12/drivers/media/platform/mtk-vcodec/mtk_vcodec_util.h"
@@ -2056,9 +2059,29 @@ jobs:
           old_th_hdr = '        "//kernel_device_modules-{}/drivers/thermal/mediatek:thermal_headers".format(kernel_version),\n'
           old_th_ko = '        "//kernel_device_modules-{}/drivers/thermal/mediatek:thermal_interface".format(kernel_version),\n'
           assert old_th_hdr in vcb and old_th_ko in vcb, "mtk-vcodec BUILD.bazel thermal anchor not found!"
-          vcb = vcb.replace(old_th_hdr, "").replace(old_th_ko, "")
+          vcb = vcb.replace(old_th_hdr, "").replace(old_th_ko, "").replace(old_sec_heap_dep, "")
           open(vcb_path, "w", encoding="utf-8").write(vcb)
-          print("[patch] Configured mtk-vcu & mtk-vcodec-dec/enc for MT6789 Linux desktop (vcp_status, no cmdq-sec/thermal_interface)")
+
+          # Stub SVP-only dmabuf_to_secure_handle() calls so mtk-vcu/dec/enc have zero mtk_sec_heap / trusted_mem dep!
+          for rel_p, old_s, new_s in [
+              ("drivers/media/platform/mtk-vcu/mtk_vcodec_mem.c",
+               "sec_handle = dmabuf_to_secure_handle(vcu_sec_handle->dbuf);",
+               "sec_handle = 0; /* SVP disabled on Linux desktop */"),
+              ("drivers/media/platform/mtk-vcodec/mtk_vcodec_dec.c",
+               "buf->dma_addr = dmabuf_to_secure_handle(buf->db_attach->dmabuf);",
+               "buf->dma_addr = 0; /* SVP disabled on Linux desktop */"),
+              ("drivers/media/platform/mtk-vcodec/mtk_vcodec_enc.c",
+               "buf->dma_addr = dmabuf_to_secure_handle(buf->db_attach->dmabuf);",
+               "buf->dma_addr = 0; /* SVP disabled on Linux desktop */"),
+              ("drivers/media/platform/mtk-vcodec/venc/venc_vcu_if.c",
+               "out.sec_mem_handle = dmabuf_to_secure_handle(bs_buf->dmabuf);",
+               "out.sec_mem_handle = 0; /* SVP disabled on Linux desktop */"),
+          ]:
+              fp = "src/kernel_device_modules-6.12/" + rel_p
+              txt = open(fp, "r", encoding="utf-8").read()
+              assert old_s in txt, f"{rel_p} dmabuf_to_secure_handle anchor not found!"
+              open(fp, "w", encoding="utf-8").write(txt.replace(old_s, new_s, 1))
+          print("[patch] Configured mtk-vcu & mtk-vcodec-dec/enc for MT6789 Linux desktop (vcp_status, no cmdq-sec/thermal/mtk_sec_heap)")
           PY
 
       - name: Configure Linux 6.12.30 (GKI + MGK + Tanzanite Linux/Halium fragment)
