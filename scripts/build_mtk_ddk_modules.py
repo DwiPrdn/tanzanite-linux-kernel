@@ -554,14 +554,16 @@ def collect_sources(target: dict, kconfig: dict, collector: BazelCollector = Non
                     if isinstance(s, str):
                         raw_srcs.append(s)
 
-    # Expand Bazel filegroup(...) labels into relative paths from target["pkg_dir"]
+    # Expand Bazel filegroup(...) labels ONLY from the same package or subpackages
+    # (prevents cross-subsystem ddk_src filegroups like iommu:ddk_src leaking into cmdq)
     pkg_dir = target["pkg_dir"]
+    pkg_prefix = target["pkg"] + "/" if target["pkg"] else ""
     srcs = []
     for s in raw_srcs:
         if collector is not None and (s.startswith("//") or s.startswith(":")):
             flbl = canonical_label(s, target["pkg"])
             fg = collector.filegroups.get(flbl)
-            if fg:
+            if fg and (fg["pkg"] == target["pkg"] or fg["pkg"].startswith(pkg_prefix)):
                 for fs in fg.get("srcs") or []:
                     if isinstance(fs, str):
                         abs_f = os.path.join(fg["pkg_dir"], fs.lstrip(":"))
