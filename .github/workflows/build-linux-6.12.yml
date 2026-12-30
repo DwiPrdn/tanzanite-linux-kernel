@@ -2026,6 +2026,47 @@ jobs:
           #endif"""
           assert old_sec_mbox in vcuc, "mtk_vcu.c clt_venc_sec anchor not found!"
           vcuc = vcuc.replace(old_sec_mbox, new_sec_mbox, 1)
+
+          # 28b. Match MT6789 Android vendor v3avpud/vpud 5.10 VCU ioctl ABI:
+          #      - SHARE_BUF_SIZE: 64 -> 80 (sizeof(struct share_obj) = 88 = 0x58 -> 0x40587600 & 0xc058760a)
+          #      - VCU_GET_LOG_OBJECT_LEGACY: _IOW('v', 11, char[LOG_INFO_SIZE]) = 0x4400760b (1024 B vs 1028 B)
+          vcuctrl_path = "src/kernel_device_modules-6.12/include/linux/mtk_vcu_controls.h"
+          vcuctrl = open(vcuctrl_path, "r", encoding="utf-8").read()
+          assert "#define SHARE_BUF_SIZE 64" in vcuctrl, "mtk_vcu_controls.h SHARE_BUF_SIZE anchor not found!"
+          vcuctrl = vcuctrl.replace("#define SHARE_BUF_SIZE 64", "#define SHARE_BUF_SIZE 80", 1)
+          old_log_ioctl = "#define VCU_GET_LOG_OBJECT\t_IOW('v', 11, struct log_test_nofuse)"
+          assert old_log_ioctl in vcuctrl, "mtk_vcu_controls.h VCU_GET_LOG_OBJECT anchor not found!"
+          vcuctrl = vcuctrl.replace(
+              old_log_ioctl,
+              old_log_ioctl + "\n#define VCU_GET_LOG_OBJECT_LEGACY\t_IOW('v', 11, char[LOG_INFO_SIZE])",
+              1,
+          )
+          open(vcuctrl_path, "w", encoding="utf-8").write(vcuctrl)
+
+          old_log_get_fn = """\tret = copy_to_user(user_data_addr, vcu->vdec_log_info,
+          \t\t\t\t(unsigned long)sizeof(struct log_test_nofuse));"""
+          assert old_log_get_fn in vcuc, "mtk_vcu.c vcu_log_get anchor not found!"
+          old_log_case = """\tcase VCU_GET_LOG_OBJECT:
+          \t\tret = vcu_log_get(vcu_dev, arg);
+          \t\tbreak;"""
+          new_log_case = """\tcase VCU_GET_LOG_OBJECT:
+          \t\tret = vcu_log_get(vcu_dev, arg);
+          \t\tbreak;
+          \tcase VCU_GET_LOG_OBJECT_LEGACY:
+          \t\tret = wait_event_freezable(vcu_dev->vdec_log_get_wq,
+          \t\t\tatomic_read(&vcu_dev->vdec_log_got));
+          \t\tif (ret == 0) {
+          \t\t\tif (copy_to_user((void __user *)arg, vcu_dev->vdec_log_info->log_info, LOG_INFO_SIZE))
+          \t\t\t\tret = -EINVAL;
+          \t\t\tatomic_set(&vcu_dev->vdec_log_got, 0);
+          \t\t}
+          \t\tbreak;"""
+          assert old_log_case in vcuc, "mtk_vcu.c VCU_GET_LOG_OBJECT case anchor not found!"
+          vcuc = vcuc.replace(old_log_case, new_log_case, 1)
+          old_compat_log = "\tcase VCU_GET_LOG_OBJECT:\n\tcase VCU_SET_LOG_OBJECT:"
+          new_compat_log = "\tcase VCU_GET_LOG_OBJECT:\n\tcase VCU_GET_LOG_OBJECT_LEGACY:\n\tcase VCU_SET_LOG_OBJECT:"
+          assert old_compat_log in vcuc, "mtk_vcu.c compat VCU_GET_LOG_OBJECT anchor not found!"
+          vcuc = vcuc.replace(old_compat_log, new_compat_log, 1)
           open(vcuc_path, "w", encoding="utf-8").write(vcuc)
 
           vcub_path = "src/kernel_device_modules-6.12/drivers/media/platform/mtk-vcu/BUILD.bazel"
