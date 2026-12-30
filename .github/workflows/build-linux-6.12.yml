@@ -2026,48 +2026,285 @@ jobs:
           #endif"""
           assert old_sec_mbox in vcuc, "mtk_vcu.c clt_venc_sec anchor not found!"
           vcuc = vcuc.replace(old_sec_mbox, new_sec_mbox, 1)
+          open(vcuc_path, "w", encoding="utf-8").write(vcuc)
 
-          # 28b. Match MT6789 Android vendor v3avpud/vpud 5.10 VCU ioctl ABI:
-          #      - SHARE_BUF_SIZE: 64 -> 80 (sizeof(struct share_obj) = 88 = 0x58 -> 0x40587600 & 0xc058760a)
-          #      - VCU_GET_LOG_OBJECT_LEGACY: _IOW('v', 11, char[LOG_INFO_SIZE]) = 0x4400760b (1024 B vs 1028 B)
-          vcuctrl_path = "src/kernel_device_modules-6.12/include/linux/mtk_vcu_controls.h"
-          vcuctrl = open(vcuctrl_path, "r", encoding="utf-8").read()
-          assert "#define SHARE_BUF_SIZE 64" in vcuctrl, "mtk_vcu_controls.h SHARE_BUF_SIZE anchor not found!"
-          vcuctrl = vcuctrl.replace("#define SHARE_BUF_SIZE 64", "#define SHARE_BUF_SIZE 80", 1)
-          old_log_ioctl = "#define VCU_GET_LOG_OBJECT\t_IOW('v', 11, struct log_test_nofuse)"
-          assert old_log_ioctl in vcuctrl, "mtk_vcu_controls.h VCU_GET_LOG_OBJECT anchor not found!"
-          vcuctrl = vcuctrl.replace(
-              old_log_ioctl,
-              old_log_ioctl + "\n#define VCU_GET_LOG_OBJECT_LEGACY\t_IOW('v', 11, char[LOG_INFO_SIZE])",
+          # 28b. Linux desktop V4L2 M2M adaptation for MT6789 VDEC (FFmpeg/mpv/GStreamer/Chromium):
+          #      - Promote V4L2_PIX_FMT_NV12 to the front of MTK_FMT_FRAME so default_cap_fmt_idx
+          #        and ENUM_FMT[0] are standard NV12 instead of proprietary M21S.
+          #      - Auto-fill sizeimage=SZ_2M on OUTPUT_MPLANE (both TRY_FMT and S_FMT) when 0.
+          #      - Map firmware M21S (16x32 tiled single-plane NV12) to standard V4L2_PIX_FMT_NV12
+          #        for userspace while keeping a separate HW DPB buffer (detile_dma/detile_va) per
+          #        capture slot so P/B-frame HW references stay 100% intact, and transparently
+          #        detile M21S -> linear NV12 (~1.2 ms/1080p frame) in get_display_buffer().
+          vdech_path = "src/kernel_device_modules-6.12/drivers/media/platform/mtk-vcodec/mtk_vcodec_dec.h"
+          vdech = open(vdech_path, "r", encoding="utf-8").read()
+          old_dec_buf = """\t// for acp debug
+          \tstruct dma_buf_attachment *non_acp_attach;"""
+          new_dec_buf = """\t/* Shadow HW DPB buffer for transparent M21S -> linear NV12 detiling */
+          \tvoid *detile_va;
+          \tdma_addr_t detile_dma;
+          \tsize_t detile_sz;
+
+          \t// for acp debug
+          \tstruct dma_buf_attachment *non_acp_attach;"""
+          assert old_dec_buf in vdech, "mtk_vcodec_dec.h mtk_video_dec_buf anchor not found!"
+          vdech = vdech.replace(old_dec_buf, new_dec_buf, 1)
+          open(vdech_path, "w", encoding="utf-8").write(vdech)
+
+          vutilc_path = "src/kernel_device_modules-6.12/drivers/media/platform/mtk-vcodec/mtk_vcodec_util.c"
+          vutilc = open(vutilc_path, "r", encoding="utf-8").read()
+          assert "#include <linux/module.h>" in vutilc, "mtk_vcodec_util.c include anchor not found!"
+          vutilc = vutilc.replace("#include <linux/module.h>", "#include <linux/module.h>\n#include <linux/dma-mapping.h>", 1)
+          old_get_fb_dma = """\t\tfor (i = 0; i < num_planes; i++) {
+          \t\t\tif (mtk_v4l2_dbg_level > 0)
+          \t\t\t\tpfb->fb_base[i].va = vb2_plane_vaddr(dst_vb, i);
+          \t\t\tpfb->fb_base[i].dma_addr = vb2_dma_contig_plane_dma_addr(dst_vb, i);"""
+          new_get_fb_dma = """\t\tfor (i = 0; i < num_planes; i++) {
+          \t\t\tif (mtk_v4l2_dbg_level > 0)
+          \t\t\t\tpfb->fb_base[i].va = vb2_plane_vaddr(dst_vb, i);
+          \t\t\tpfb->fb_base[i].dma_addr = vb2_dma_contig_plane_dma_addr(dst_vb, i);
+          \t\t\tif (i == 0 && num_planes == 1 &&
+          \t\t\t\tctx->q_data[MTK_Q_DATA_DST].fmt &&
+          \t\t\t\tctx->q_data[MTK_Q_DATA_DST].fmt->fourcc == V4L2_PIX_FMT_NV12 &&
+          \t\t\t\tctx->picinfo.fourcc == v4l2_fourcc('M', '2', '1', 'S')) {
+          \t\t\t\tsize_t psz = vb2_plane_size(dst_vb, 0);
+          \t\t\t\tif (dst_buf_info->detile_va && dst_buf_info->detile_sz < psz) {
+          \t\t\t\t\tdma_free_coherent(dst_vb->vb2_queue->dev, dst_buf_info->detile_sz,
+          \t\t\t\t\t\tdst_buf_info->detile_va, dst_buf_info->detile_dma);
+          \t\t\t\t\tdst_buf_info->detile_va = NULL;
+          \t\t\t\t\tdst_buf_info->detile_dma = 0;
+          \t\t\t\t\tdst_buf_info->detile_sz = 0;
+          \t\t\t\t}
+          \t\t\t\tif (!dst_buf_info->detile_va && psz > 0) {
+          \t\t\t\t\tdst_buf_info->detile_va = dma_alloc_coherent(
+          \t\t\t\t\t\tdst_vb->vb2_queue->dev, psz,
+          \t\t\t\t\t\t&dst_buf_info->detile_dma, GFP_KERNEL);
+          \t\t\t\t\tif (dst_buf_info->detile_va)
+          \t\t\t\t\t\tdst_buf_info->detile_sz = psz;
+          \t\t\t\t}
+          \t\t\t\tif (dst_buf_info->detile_va)
+          \t\t\t\t\tpfb->fb_base[0].dma_addr = dst_buf_info->detile_dma;
+          \t\t\t}"""
+          assert old_get_fb_dma in vutilc, "mtk_vcodec_util.c mtk_vcodec_get_fb anchor not found!"
+          vutilc = vutilc.replace(old_get_fb_dma, new_get_fb_dma, 1)
+          open(vutilc_path, "w", encoding="utf-8").write(vutilc)
+
+          vdecc_path = "src/kernel_device_modules-6.12/drivers/media/platform/mtk-vcodec/mtk_vcodec_dec.c"
+          vdecc = open(vdecc_path, "r", encoding="utf-8").read()
+          assert "#include <media/v4l2-event.h>" in vdecc, "mtk_vcodec_dec.c include anchor not found!"
+          vdecc = vdecc.replace(
+              "#include <media/v4l2-event.h>",
+              "#include <linux/dma-mapping.h>\n#include <linux/slab.h>\n#include <media/v4l2-event.h>",
               1,
           )
-          open(vcuctrl_path, "w", encoding="utf-8").write(vcuctrl)
+          old_cap_idx = """\t\tfor (i = 0; i < MTK_MAX_DEC_CODECS_SUPPORT; i++) {
+          \t\t\tif (mtk_vdec_formats[i].fourcc != 0 &&
+          \t\t\t\tmtk_vdec_formats[i].type == MTK_FMT_FRAME) {
+          \t\t\t\tdefault_cap_fmt_idx = i;
+          \t\t\t\tbreak;
+          \t\t\t}
+          \t\t}"""
+          new_cap_idx = """\t\t{
+          \t\t\tunsigned int first_frame = MTK_MAX_DEC_CODECS_SUPPORT;
+          \t\t\tfor (i = 0; i < MTK_MAX_DEC_CODECS_SUPPORT; i++) {
+          \t\t\t\tif (mtk_vdec_formats[i].fourcc != 0 &&
+          \t\t\t\t\tmtk_vdec_formats[i].type == MTK_FMT_FRAME) {
+          \t\t\t\t\tfirst_frame = i;
+          \t\t\t\t\tbreak;
+          \t\t\t\t}
+          \t\t\t}
+          \t\t\tif (first_frame < MTK_MAX_DEC_CODECS_SUPPORT) {
+          \t\t\t\tfor (i = first_frame; i < MTK_MAX_DEC_CODECS_SUPPORT; i++) {
+          \t\t\t\t\tif (mtk_vdec_formats[i].type == MTK_FMT_FRAME &&
+          \t\t\t\t\t\tmtk_vdec_formats[i].fourcc == V4L2_PIX_FMT_NV12) {
+          \t\t\t\t\t\tstruct mtk_video_fmt tmp = mtk_vdec_formats[first_frame];
+          \t\t\t\t\t\tmtk_vdec_formats[first_frame] = mtk_vdec_formats[i];
+          \t\t\t\t\t\tmtk_vdec_formats[i] = tmp;
+          \t\t\t\t\t\tbreak;
+          \t\t\t\t\t}
+          \t\t\t\t}
+          \t\t\t\tdefault_cap_fmt_idx = first_frame;
+          \t\t\t}
+          \t\t}"""
+          assert old_cap_idx in vdecc, "mtk_vcodec_dec.c default_cap_fmt_idx anchor not found!"
+          vdecc = vdecc.replace(old_cap_idx, new_cap_idx, 1)
 
-          old_log_get_fn = """\tret = copy_to_user(user_data_addr, vcu->vdec_log_info,
-          \t\t\t\t(unsigned long)sizeof(struct log_test_nofuse));"""
-          assert old_log_get_fn in vcuc, "mtk_vcu.c vcu_log_get anchor not found!"
-          old_log_case = """\tcase VCU_GET_LOG_OBJECT:
-          \t\tret = vcu_log_get(vcu_dev, arg);
-          \t\tbreak;"""
-          new_log_case = """\tcase VCU_GET_LOG_OBJECT:
-          \t\tret = vcu_log_get(vcu_dev, arg);
-          \t\tbreak;
-          \tcase VCU_GET_LOG_OBJECT_LEGACY:
-          \t\tret = wait_event_freezable(vcu_dev->vdec_log_get_wq,
-          \t\t\tatomic_read(&vcu_dev->vdec_log_got));
-          \t\tif (ret == 0) {
-          \t\t\tif (copy_to_user((void __user *)arg, vcu_dev->vdec_log_info->log_info, LOG_INFO_SIZE))
-          \t\t\t\tret = -EINVAL;
-          \t\t\tatomic_set(&vcu_dev->vdec_log_got, 0);
+          old_disp_fn = """static struct vb2_buffer *get_display_buffer(struct mtk_vcodec_ctx *ctx,"""
+          detile_helper = """static void mtk_vdec_detile_m21s_to_nv12(const u8 *src, u8 *dst, u32 w, u32 h)
+          {
+          \tu32 tiles_x = w >> 4;
+          \tu32 tiles_y = h >> 5;
+          \tu32 uv_tiles_y = (h >> 1) >> 4;
+          \tsize_t y_sz = (size_t)w * h;
+          \tsize_t strip_sz = (size_t)w * 32;
+          \tu8 *buf, *in_s, *out_s;
+          \tu32 ty, tx, ly;
+
+          \tif (!src || !dst || w < 16 || h < 32 || (w & 15) || (h & 31))
+          \t\treturn;
+
+          \tbuf = kvmalloc(strip_sz * 2, GFP_KERNEL);
+          \tif (buf) {
+          \t\tin_s = buf;
+          \t\tout_s = buf + strip_sz;
+          \t\tfor (ty = 0; ty < tiles_y; ty++) {
+          \t\t\tmemcpy(in_s, src + (size_t)ty * strip_sz, strip_sz);
+          \t\t\tfor (tx = 0; tx < tiles_x; tx++) {
+          \t\t\t\tconst u64 *s = (const u64 *)(in_s + (size_t)tx * 512);
+          \t\t\t\tu8 *d = out_s + ((size_t)tx << 4);
+          \t\t\t\tfor (ly = 0; ly < 32; ly++) {
+          \t\t\t\t\tu64 *dp = (u64 *)d;
+          \t\t\t\t\tdp[0] = s[0];
+          \t\t\t\t\tdp[1] = s[1];
+          \t\t\t\t\ts += 2;
+          \t\t\t\t\td += w;
+          \t\t\t\t}
+          \t\t\t}
+          \t\t\tmemcpy(dst + (size_t)ty * strip_sz, out_s, strip_sz);
           \t\t}
-          \t\tbreak;"""
-          assert old_log_case in vcuc, "mtk_vcu.c VCU_GET_LOG_OBJECT case anchor not found!"
-          vcuc = vcuc.replace(old_log_case, new_log_case, 1)
-          old_compat_log = "\tcase VCU_GET_LOG_OBJECT:\n\tcase VCU_SET_LOG_OBJECT:"
-          new_compat_log = "\tcase VCU_GET_LOG_OBJECT:\n\tcase VCU_GET_LOG_OBJECT_LEGACY:\n\tcase VCU_SET_LOG_OBJECT:"
-          assert old_compat_log in vcuc, "mtk_vcu.c compat VCU_GET_LOG_OBJECT anchor not found!"
-          vcuc = vcuc.replace(old_compat_log, new_compat_log, 1)
-          open(vcuc_path, "w", encoding="utf-8").write(vcuc)
+          \t\t{
+          \t\t\tconst u8 *src_uv = src + y_sz;
+          \t\t\tu8 *dst_uv = dst + y_sz;
+          \t\t\tsize_t uv_strip = (size_t)w * 16;
+          \t\t\tfor (ty = 0; ty < uv_tiles_y; ty++) {
+          \t\t\t\tmemcpy(in_s, src_uv + (size_t)ty * uv_strip, uv_strip);
+          \t\t\t\tfor (tx = 0; tx < tiles_x; tx++) {
+          \t\t\t\t\tconst u64 *s = (const u64 *)(in_s + (size_t)tx * 256);
+          \t\t\t\t\tu8 *d = out_s + ((size_t)tx << 4);
+          \t\t\t\t\tfor (ly = 0; ly < 16; ly++) {
+          \t\t\t\t\t\tu64 *dp = (u64 *)d;
+          \t\t\t\t\t\tdp[0] = s[0];
+          \t\t\t\t\t\tdp[1] = s[1];
+          \t\t\t\t\t\ts += 2;
+          \t\t\t\t\t\td += w;
+          \t\t\t\t\t}
+          \t\t\t\t}
+          \t\t\t\tmemcpy(dst_uv + (size_t)ty * uv_strip, out_s, uv_strip);
+          \t\t\t}
+          \t\t}
+          \t\tkvfree(buf);
+          \t\treturn;
+          \t}
+          \tfor (ty = 0; ty < tiles_y; ty++) {
+          \t\tu8 *row_base = dst + (size_t)(ty << 5) * w;
+          \t\tconst u8 *tile_row = src + (size_t)ty * strip_sz;
+          \t\tfor (tx = 0; tx < tiles_x; tx++) {
+          \t\t\tconst u64 *s = (const u64 *)(tile_row + (size_t)tx * 512);
+          \t\t\tu8 *d = row_base + ((size_t)tx << 4);
+          \t\t\tfor (ly = 0; ly < 32; ly++) {
+          \t\t\t\tu64 *dp = (u64 *)d;
+          \t\t\t\tdp[0] = s[0];
+          \t\t\t\tdp[1] = s[1];
+          \t\t\t\ts += 2;
+          \t\t\t\td += w;
+          \t\t\t}
+          \t\t}
+          \t}
+          \t{
+          \t\tconst u8 *src_uv = src + y_sz;
+          \t\tu8 *dst_uv = dst + y_sz;
+          \t\tfor (ty = 0; ty < uv_tiles_y; ty++) {
+          \t\t\tu8 *row_base = dst_uv + (size_t)(ty << 4) * w;
+          \t\t\tconst u8 *tile_row = src_uv + (size_t)ty * w * 16;
+          \t\t\tfor (tx = 0; tx < tiles_x; tx++) {
+          \t\t\t\tconst u64 *s = (const u64 *)(tile_row + (size_t)tx * 256);
+          \t\t\t\tu8 *d = row_base + ((size_t)tx << 4);
+          \t\t\t\tfor (ly = 0; ly < 16; ly++) {
+          \t\t\t\t\tu64 *dp = (u64 *)d;
+          \t\t\t\t\tdp[0] = s[0];
+          \t\t\t\t\tdp[1] = s[1];
+          \t\t\t\t\ts += 2;
+          \t\t\t\t\td += w;
+          \t\t\t\t}
+          \t\t\t}
+          \t\t}
+          \t}
+          }
+
+          static struct vb2_buffer *get_display_buffer(struct mtk_vcodec_ctx *ctx,"""
+          assert old_disp_fn in vdecc, "mtk_vcodec_dec.c get_display_buffer anchor not found!"
+          vdecc = vdecc.replace(old_disp_fn, detile_helper, 1)
+
+          old_disp_done = """\t\tmtk_vdec_lpw_put_disp(ctx, dstbuf->vb.vb2_buf.timestamp);
+          \t\tmtk_vcodec_in_out_trace_count(ctx, dstbuf->vb.vb2_buf.type, false, -1);
+          \t\tv4l2_m2m_buf_done(&dstbuf->vb, VB2_BUF_STATE_DONE);"""
+          new_disp_done = """\t\tif (!no_output && dstbuf->detile_va) {
+          \t\t\tu8 *dst_va = vb2_plane_vaddr(&dstbuf->vb.vb2_buf, 0);
+          \t\t\tu32 dw = ctx->picinfo.buf_w;
+          \t\t\tu32 dh = ctx->picinfo.buf_h;
+          \t\t\tsize_t need = (size_t)dw * dh * 3 / 2;
+          \t\t\tif (dst_va && need > 0 && need <= dstbuf->detile_sz &&
+          \t\t\t\tneed <= vb2_plane_size(&dstbuf->vb.vb2_buf, 0))
+          \t\t\t\tmtk_vdec_detile_m21s_to_nv12(dstbuf->detile_va, dst_va, dw, dh);
+          \t\t}
+          \t\tmtk_vdec_lpw_put_disp(ctx, dstbuf->vb.vb2_buf.timestamp);
+          \t\tmtk_vcodec_in_out_trace_count(ctx, dstbuf->vb.vb2_buf.type, false, -1);
+          \t\tv4l2_m2m_buf_done(&dstbuf->vb, VB2_BUF_STATE_DONE);"""
+          assert old_disp_done in vdecc, "mtk_vcodec_dec.c disp buf_done anchor not found!"
+          vdecc = vdecc.replace(old_disp_done, new_disp_done, 1)
+
+          old_try_out = """\tif (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+          \t\tpix_fmt_mp->num_planes = 1;
+          \t\tpix_fmt_mp->plane_fmt[0].bytesperline = 0;
+          \t} else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {"""
+          new_try_out = """\tif (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+          \t\tpix_fmt_mp->num_planes = 1;
+          \t\tpix_fmt_mp->plane_fmt[0].bytesperline = 0;
+          \t\tif (pix_fmt_mp->plane_fmt[0].sizeimage == 0)
+          \t\t\tpix_fmt_mp->plane_fmt[0].sizeimage = SZ_2M;
+          \t} else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {"""
+          assert old_try_out in vdecc, "mtk_vcodec_dec.c vidioc_try_fmt out anchor not found!"
+          vdecc = vdecc.replace(old_try_out, new_try_out, 1)
+
+          old_sz_err = """\tif (pix_fmt_mp->plane_fmt[0].sizeimage == 0) {
+          \t\tmtk_v4l2_err("sizeimage of output format must be given");
+          \t\treturn -EINVAL;
+          \t}"""
+          new_sz_err = """\tif (pix_fmt_mp->plane_fmt[0].sizeimage == 0)
+          \t\tpix_fmt_mp->plane_fmt[0].sizeimage = SZ_2M;"""
+          assert old_sz_err in vdecc, "mtk_vcodec_dec.c sizeimage anchor not found!"
+          vdecc = vdecc.replace(old_sz_err, new_sz_err, 1)
+
+          old_gfmt_fourcc = """\t\tfourcc = ctx->picinfo.fourcc;
+          \t\tq_data->fmt = mtk_find_fmt_by_pixel(fourcc);"""
+          new_gfmt_fourcc = """\t\tfourcc = ctx->picinfo.fourcc;
+          \t\tif (fourcc == v4l2_fourcc('M', '2', '1', 'S'))
+          \t\t\tfourcc = V4L2_PIX_FMT_NV12;
+          \t\tq_data->fmt = mtk_find_fmt_by_pixel(fourcc);"""
+          assert old_gfmt_fourcc in vdecc, "mtk_vcodec_dec.c g_fmt fourcc anchor not found!"
+          vdecc = vdecc.replace(old_gfmt_fourcc, new_gfmt_fourcc, 1)
+
+          old_init_fourcc = """\tdst_q_data = &ctx->q_data[MTK_Q_DATA_DST];
+          \tfourcc = ctx->last_decoded_picinfo.fourcc;
+          \tdst_q_data->fmt = mtk_find_fmt_by_pixel(fourcc);"""
+          new_init_fourcc = """\tdst_q_data = &ctx->q_data[MTK_Q_DATA_DST];
+          \tfourcc = ctx->last_decoded_picinfo.fourcc;
+          \tif (fourcc == v4l2_fourcc('M', '2', '1', 'S'))
+          \t\tfourcc = V4L2_PIX_FMT_NV12;
+          \tdst_q_data->fmt = mtk_find_fmt_by_pixel(fourcc);"""
+          assert old_init_fourcc in vdecc, "mtk_vcodec_dec.c init fourcc anchor not found!"
+          vdecc = vdecc.replace(old_init_fourcc, new_init_fourcc, 1)
+
+          old_cleanup_end = """\t\tmutex_unlock(&ctx->buf_lock);
+          \t}
+          }
+
+          static int vb2ops_vdec_buf_init(struct vb2_buffer *vb)"""
+          new_cleanup_end = """\t\tmutex_unlock(&ctx->buf_lock);
+          \t}
+          \tif (vb->vb2_queue->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE && buf->detile_va) {
+          \t\tdma_free_coherent(vb->vb2_queue->dev, buf->detile_sz,
+          \t\t\tbuf->detile_va, buf->detile_dma);
+          \t\tbuf->detile_va = NULL;
+          \t\tbuf->detile_dma = 0;
+          \t\tbuf->detile_sz = 0;
+          \t}
+          }
+
+          static int vb2ops_vdec_buf_init(struct vb2_buffer *vb)"""
+          assert old_cleanup_end in vdecc, "mtk_vcodec_dec.c buf_cleanup anchor not found!"
+          vdecc = vdecc.replace(old_cleanup_end, new_cleanup_end, 1)
+          open(vdecc_path, "w", encoding="utf-8").write(vdecc)
 
           vcub_path = "src/kernel_device_modules-6.12/drivers/media/platform/mtk-vcu/BUILD.bazel"
           vcub = open(vcub_path, "r", encoding="utf-8").read()
