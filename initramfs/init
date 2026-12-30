@@ -28,7 +28,7 @@ if [ -d "/lib/modules/${KVER}" ]; then
         clk_mt6789_mmsys clk_mt6789_disp_dsc clk_mt6789_mfgcfg clk_mt6789_audiosys \
         clk_mt6789_img clk_mt6789_cam clk_mt6789_vcodec \
         mtk_scpsys mtk_scpsys_mt6789 mtk_dvfsrc mtk_emi mtk_emibus_icc \
-        mtk_dvfsrc_regulator mtk_dvfsrc_devfreq mtk_dvfsrc_start \
+        mtk_dvfsrc_regulator mtk_dvfsrc_devfreq mtk_dvfsrc_start mediatek_cpufreq_hw \
         mtk_pmic_wrap mt6397 mt6358_regulator spmi_mtk_pmif regmap_spmi mtk_spmi_pmic \
         i2c_mt65xx \
         blocktag cqhci mtk_mmc_dbg mtk_mmc \

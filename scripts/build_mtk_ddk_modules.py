@@ -46,6 +46,7 @@ SEED_MODULES = [
     "mtk-dvfsrc-regulator",
     "mtk-dvfsrc-devfreq",
     "mtk-dvfsrc-start",
+    "mediatek-cpufreq-hw",
     "mtk-emi",
     "mtk-emibus-icc",
     "pwm-mtk-disp",

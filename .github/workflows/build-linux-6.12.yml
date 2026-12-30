@@ -1304,8 +1304,15 @@ jobs:
           \tdesc->role_def = TYPEC_ROLE_TRY_SNK;"""
           assert old_sc_role in sc_tcpc, "tcpc_sc660x.c role_def anchor not found!"
           sc_tcpc = sc_tcpc.replace(old_sc_role, new_sc_role, 1)
+          old_sc_of = """static const struct of_device_id sc_match_table[] = {
+          \t{.compatible = "southchip,sc660x",},
+          \t{},
+          };"""
+          new_sc_of = old_sc_of + "\nMODULE_DEVICE_TABLE(of, sc_match_table);"
+          assert old_sc_of in sc_tcpc, "tcpc_sc660x.c of_match_table anchor not found!"
+          sc_tcpc = sc_tcpc.replace(old_sc_of, new_sc_of, 1)
           open(sc_tcpc_path, "w", encoding="utf-8").write(sc_tcpc)
-          print("[patch] Forced TYPEC_ROLE_TRY_SNK in tcpc_sc660x.c")
+          print("[patch] Forced TYPEC_ROLE_TRY_SNK + MODULE_DEVICE_TABLE(of) in tcpc_sc660x.c")
 
           ba_tcpc_path = "src/kernel_device_modules-6.12/drivers/misc/hq_typec/tcpc/tcpc_ba41a.c"
           ba_tcpc = open(ba_tcpc_path, "r", encoding="utf-8").read()
@@ -1348,6 +1355,10 @@ jobs:
           old_rtpd_put = "\tpower_supply_put(rpmd->chg_psy);"
           new_rtpd_put = "\tif (rpmd->chg_psy)\n\t\tpower_supply_put(rpmd->chg_psy);"
           rtpd = rtpd.replace(old_rtpd_put, new_rtpd_put)
+          old_rtpd_set = "\t\t\tpower_supply_set_property(rpmd->chg_psy,"
+          new_rtpd_set = "\t\t\tif (rpmd->chg_psy)\n\t\t\t\tpower_supply_set_property(rpmd->chg_psy,"
+          assert old_rtpd_set in rtpd, "rt_pd_manager.c power_supply_set_property anchor not found!"
+          rtpd = rtpd.replace(old_rtpd_set, new_rtpd_set)
           open(rtpd_path, "w", encoding="utf-8").write(rtpd)
           print("[patch] Patched rt_pd_manager.c for Huaqin primary_chg 5V OTG boost & optional usb psy")
 
@@ -1461,8 +1472,21 @@ jobs:
           new_sh_tcpc = "\tif (manager->tcpc && manager->tcpc->ops && manager->tcpc->ops->set_dis_vconn_ov) {"
           assert old_sh_tcpc in hqm, "hq_charger_manager.c shutdown tcpc anchor not found!"
           hqm = hqm.replace(old_sh_tcpc, new_sh_tcpc, 1)
+
+          old_probe_chk = """\tcharger_manager_check_dev(manager);
+
+          \tret = charger_manager_parse_dts(manager);"""
+          new_probe_chk = """\tcharger_manager_check_dev(manager);
+          \tif (IS_ERR_OR_NULL(manager->charger)) {
+          \t\thq_info("primary_chg not ready yet, deferring main_chg probe\\n");
+          \t\treturn -EPROBE_DEFER;
+          \t}
+
+          \tret = charger_manager_parse_dts(manager);"""
+          assert old_probe_chk in hqm, "hq_charger_manager.c probe check_dev anchor not found!"
+          hqm = hqm.replace(old_probe_chk, new_probe_chk, 1)
           open(hqm_path, "w", encoding="utf-8").write(hqm)
-          print("[patch] Patched hq_charger_manager.c (permanent TRY_SNK OTG + NULL g_policy/tcpc guards)")
+          print("[patch] Patched hq_charger_manager.c (permanent TRY_SNK OTG + NULL guards + EPROBE_DEFER until primary_chg)")
 
           hqs_path = "src/kernel_device_modules-6.12/drivers/power/supply/hq_chg/charger_policy/hq_charge_sysfs.c"
           hqs = open(hqs_path, "r", encoding="utf-8").read()
@@ -1565,8 +1589,73 @@ jobs:
           new_pval_typo = "\tcycle_count = pval.intval;"
           assert old_pval_typo in hqs, "hq_charge_sysfs.c pval->intval typo anchor not found!"
           hqs = hqs.replace(old_pval_typo, new_pval_typo, 1)
+
+          # Run 25 Crash #1 fix: guard NULL manager->charger in charger_chg_get_property (psp 0x49 MODEL_NAME +0x40c deref!)
+          # and in input_suspend / shipmode sysfs stores, plus initialize vbus_type = VBUS_TYPE_NONE.
+          old_vbus_decl = "\tenum vbus_type vbus_type;"
+          new_vbus_decl = "\tenum vbus_type vbus_type = VBUS_TYPE_NONE;"
+          assert old_vbus_decl in hqs, "hq_charge_sysfs.c vbus_type decl anchor not found!"
+          hqs = hqs.replace(old_vbus_decl, new_vbus_decl, 1)
+
+          old_chg_model = """\t\tcase POWER_SUPPLY_PROP_USB_TYPE:
+          \t\t\tret = charger_get_vbus_type(manager->charger, &vbus_type);
+          \t\t\tif (ret < 0)
+          \t\t\t\thq_err("Couldn't get usb type ret=%d\\n", ret);
+          \t\t\tif (vbus_type == VBUS_TYPE_NONE)
+          \t\t\t\tval->intval = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+          \t\t\telse
+          \t\t\t\tval->intval = POWER_SUPPLY_USB_TYPE_PD;
+          \t\t\tbreak;
+          \t\tcase POWER_SUPPLY_PROP_MODEL_NAME:
+          \t\t\thq_info("vendor_supply_id = %d\\n", manager->charger->vendor_supply_id);
+          \t\t\tif (manager->charger->vendor_supply_id == FIRST_SUPPLY)
+          \t\t\t\tval->strval = "sc6601";
+          \t\t\telse if (manager->charger->vendor_supply_id == SECOND_SUPPLY)
+          \t\t\t\tval->strval = "sy6976";
+          \t\t\tbreak;"""
+          new_chg_model = """\t\tcase POWER_SUPPLY_PROP_USB_TYPE:
+          \t\t\tif (IS_ERR_OR_NULL(manager->charger)) {
+          \t\t\t\tval->intval = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+          \t\t\t\tbreak;
+          \t\t\t}
+          \t\t\tret = charger_get_vbus_type(manager->charger, &vbus_type);
+          \t\t\tif (ret < 0) {
+          \t\t\t\thq_err("Couldn't get usb type ret=%d\\n", ret);
+          \t\t\t\tvbus_type = VBUS_TYPE_NONE;
+          \t\t\t}
+          \t\t\tif (vbus_type == VBUS_TYPE_NONE)
+          \t\t\t\tval->intval = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+          \t\t\telse
+          \t\t\t\tval->intval = POWER_SUPPLY_USB_TYPE_PD;
+          \t\t\tbreak;
+          \t\tcase POWER_SUPPLY_PROP_MODEL_NAME:
+          \t\t\tif (IS_ERR_OR_NULL(manager->charger)) {
+          \t\t\t\tval->strval = "unknown";
+          \t\t\t\tbreak;
+          \t\t\t}
+          \t\t\thq_info("vendor_supply_id = %d\\n", manager->charger->vendor_supply_id);
+          \t\t\tif (manager->charger->vendor_supply_id == FIRST_SUPPLY)
+          \t\t\t\tval->strval = "sc6601";
+          \t\t\telse if (manager->charger->vendor_supply_id == SECOND_SUPPLY)
+          \t\t\t\tval->strval = "sy6976";
+          \t\t\telse
+          \t\t\t\tval->strval = "unknown";
+          \t\t\tbreak;"""
+          assert old_chg_model in hqs, "hq_charge_sysfs.c MODEL_NAME anchor not found!"
+          hqs = hqs.replace(old_chg_model, new_chg_model, 1)
+
+          old_in_susp = "\tmanager->charger->input_suspend = manager->input_suspend;"
+          new_in_susp = "\tif (!IS_ERR_OR_NULL(manager->charger))\n\t\tmanager->charger->input_suspend = manager->input_suspend;"
+          assert old_in_susp in hqs, "hq_charge_sysfs.c input_suspend anchor not found!"
+          hqs = hqs.replace(old_in_susp, new_in_susp, 1)
+
+          old_ship = "\tmanager->charger->shipmode_flag = manager->shipmode;"
+          new_ship = "\tif (!IS_ERR_OR_NULL(manager->charger))\n\t\tmanager->charger->shipmode_flag = manager->shipmode;"
+          assert old_ship in hqs, "hq_charge_sysfs.c shipmode_flag anchor not found!"
+          hqs = hqs.replace(old_ship, new_ship, 1)
+
           open(hqs_path, "w", encoding="utf-8").write(hqs)
-          print("[patch] Patched hq_charge_sysfs.c with hardware VBAT ADC OCV Battery % fallback + pval typo fix")
+          print("[patch] Patched hq_charge_sysfs.c (NULL manager->charger guards + VBAT ADC OCV Battery % + pval typo fix)")
 
           # 11c. Guard unguarded soft_soc_threshold in hq_jeita.c when CONFIG_HUAQIN_SOFT_ITERM_SUPPORT is off
           hqj_path = "src/kernel_device_modules-6.12/drivers/power/supply/hq_chg/charger_policy/hq_jeita.c"
@@ -1610,6 +1699,112 @@ jobs:
           hqmh = hqmh.replace(old_auth_hdr, new_auth_hdr, 1)
           open(hqmh_path, "w", encoding="utf-8").write(hqmh)
           print("[patch] Exposed soft_term_status, xm_outdoor_current, apdo_max & auth cycle fields unconditionally in hq_charger_manager.h")
+
+          # 12. Priority #2 CPUFreq: export OF modalias in mediatek-cpufreq-hw_main.c so udev auto-loads it!
+          cpufreq_path = "src/kernel_device_modules-6.12/drivers/cpufreq/mediatek-cpufreq-hw_main.c"
+          cf = open(cpufreq_path, "r", encoding="utf-8").read()
+          old_cf_of = """static const struct of_device_id mtk_cpufreq_hw_match[] = {
+          \t{ .compatible = "mediatek,cpufreq-hw", .data = &cpufreq_mtk_offsets },
+          \t{}
+          };"""
+          new_cf_of = old_cf_of + "\nMODULE_DEVICE_TABLE(of, mtk_cpufreq_hw_match);"
+          assert old_cf_of in cf, "mediatek-cpufreq-hw_main.c of_match_table anchor not found!"
+          cf = cf.replace(old_cf_of, new_cf_of, 1)
+          open(cpufreq_path, "w", encoding="utf-8").write(cf)
+          print("[patch] Added MODULE_DEVICE_TABLE(of) to mediatek-cpufreq-hw_main.c")
+
+          # 13. Native /sys/class/backlight/lcd-backlight bridge in leds-mtk.c for GNOME/Wayland brightness slider!
+          leds_path = "src/kernel_device_modules-6.12/drivers/leds/leds-mtk.c"
+          leds = open(leds_path, "r", encoding="utf-8").read()
+          old_leds_inc = "#include <linux/leds.h>"
+          new_leds_inc = "#include <linux/leds.h>\n#include <linux/backlight.h>"
+          assert old_leds_inc in leds, "leds-mtk.c leds.h include anchor not found!"
+          leds = leds.replace(old_leds_inc, new_leds_inc, 1)
+
+          old_leds_end = """\tpr_info("%s devm_led_classdev_register end! ", led_dat->conf.cdev.name);
+
+          \treturn ret;"""
+          new_leds_end = """#if IS_ENABLED(CONFIG_BACKLIGHT_CLASS_DEVICE)
+          \tif (led_dat->conf.cdev.name && !strcmp(led_dat->conf.cdev.name, "lcd-backlight")) {
+          \t\tstruct backlight_properties bl_props;
+          \t\tstruct backlight_device *bl;
+
+          \t\tmemset(&bl_props, 0, sizeof(bl_props));
+          \t\tbl_props.type = BACKLIGHT_RAW;
+          \t\tbl_props.max_brightness = led_dat->conf.cdev.max_brightness;
+          \t\tbl_props.brightness = led_dat->conf.cdev.brightness;
+          \t\tbl = devm_backlight_device_register(parent, "lcd-backlight", parent,
+          \t\t\t\t\t\t    led_dat, &mtk_led_bl_ops, &bl_props);
+          \t\tif (IS_ERR(bl))
+          \t\t\tpr_warn("Failed to register backlight class for lcd-backlight: %ld\\n", PTR_ERR(bl));
+          \t\telse
+          \t\t\tpr_info("Registered /sys/class/backlight/lcd-backlight (max=%d, cur=%d)\\n",
+          \t\t\t\tbl_props.max_brightness, bl_props.brightness);
+          \t}
+          #endif
+          \tpr_info("%s devm_led_classdev_register end! ", led_dat->conf.cdev.name);
+
+          \treturn ret;"""
+          assert old_leds_end in leds, "leds-mtk.c register end anchor not found!"
+          bl_ops_anchor = "int mt_leds_classdev_register(struct device *parent,"
+          bl_ops_code = """#if IS_ENABLED(CONFIG_BACKLIGHT_CLASS_DEVICE)
+          static int mtk_led_bl_update_status(struct backlight_device *bl)
+          {
+          \tstruct mt_led_data *led_dat = bl_get_data(bl);
+          \tint brightness = backlight_get_brightness(bl);
+
+          \tif (!led_dat)
+          \t\treturn -ENODEV;
+          \tled_dat->conf.cdev.brightness = brightness;
+          \treturn mtk_set_brightness(&led_dat->conf.cdev, brightness);
+          }
+
+          static int mtk_led_bl_get_brightness(struct backlight_device *bl)
+          {
+          \tstruct mt_led_data *led_dat = bl_get_data(bl);
+
+          \treturn led_dat ? led_dat->conf.cdev.brightness : 0;
+          }
+
+          static const struct backlight_ops mtk_led_bl_ops = {
+          \t.update_status = mtk_led_bl_update_status,
+          \t.get_brightness = mtk_led_bl_get_brightness,
+          };
+          #endif
+
+          """ + bl_ops_anchor
+          assert bl_ops_anchor in leds, "leds-mtk.c mt_leds_classdev_register anchor not found!"
+          leds = leds.replace(bl_ops_anchor, bl_ops_code, 1).replace(old_leds_end, new_leds_end, 1)
+          open(leds_path, "w", encoding="utf-8").write(leds)
+          print("[patch] Added /sys/class/backlight/lcd-backlight bridge to leds-mtk.c")
+
+          # 14. Fix reboot bootloader / recovery via syscon-reboot-mode:
+          #     Raise mtk_wdt restart priority (200 > PSCI 129) and clear IRQ/DUAL bits before WDT_SWRST
+          #     so WDT_NONRST_REG2 (0x10007024 = 0x03 bootloader) survives warm reset into MTK LK!
+          wdt_path = "src/kernel_device_modules-6.12/drivers/watchdog/mtk_wdt.c"
+          wdt = open(wdt_path, "r", encoding="utf-8").read()
+          old_wdt_prio = "\twatchdog_set_restart_priority(&mtk_wdt->wdt_dev, 128);"
+          new_wdt_prio = "\twatchdog_set_restart_priority(&mtk_wdt->wdt_dev, 200);"
+          assert old_wdt_prio in wdt, "mtk_wdt.c restart priority anchor not found!"
+          wdt = wdt.replace(old_wdt_prio, new_wdt_prio, 1)
+          old_wdt_rst = """\twhile (1) {
+          \t\twritel(WDT_SWRST_KEY, wdt_base + WDT_SWRST);
+          \t\tmdelay(5);
+          \t}"""
+          new_wdt_rst = """\t{
+          \t\tu32 reg = readl(wdt_base + WDT_MODE);
+          \t\treg &= ~(WDT_MODE_IRQ_EN | WDT_MODE_DUAL_EN);
+          \t\treg |= (WDT_MODE_EN | WDT_MODE_EXRST_EN | WDT_MODE_KEY);
+          \t\twritel(reg, wdt_base + WDT_MODE);
+          \t}
+          \twhile (1) {
+          \t\twritel(WDT_SWRST_KEY, wdt_base + WDT_SWRST);
+          \t\tmdelay(5);
+          \t}"""
+          assert old_wdt_rst in wdt, "mtk_wdt.c mtk_wdt_restart anchor not found!"
+          wdt = wdt.replace(old_wdt_rst, new_wdt_rst, 1)
+          open(wdt_path, "w", encoding="utf-8").write(wdt)
+          print("[patch] Raised mtk_wdt restart priority (200) for syscon-reboot-mode bootloader/recovery")
           PY
 
       - name: Configure Linux 6.12.30 (GKI + MGK + Tanzanite Linux/Halium fragment)
