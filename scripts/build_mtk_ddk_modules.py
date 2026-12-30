@@ -452,10 +452,13 @@ def resolve_includes(target: dict, collector: BazelCollector, ksrc: str, dmod: s
     for inc in target.get("linux_includes") or []:
         add_inc(inc, target["pkg_dir"])
 
-    # Enqueue header_deps & ko_deps (Kleaf exports hdrs/includes of ko_deps too!)
+    # Enqueue header_deps, ko_deps, and any label refs inside hdrs (Kleaf exports hdrs/includes too!)
     for dep in (target.get("header_deps") or []) + (target.get("ko_deps") or []):
         if isinstance(dep, str):
             queue.append(canonical_label(dep, target["pkg"]))
+    for h in target.get("hdrs") or []:
+        if isinstance(h, str) and (h.startswith("//") or h.startswith(":")):
+            queue.append(canonical_label(h, target["pkg"]))
 
     while queue:
         lbl = queue.popleft()
@@ -480,11 +483,16 @@ def resolve_includes(target: dict, collector: BazelCollector, ksrc: str, dmod: s
         for subdep in obj.get("header_deps") or []:
             if isinstance(subdep, str):
                 queue.append(canonical_label(subdep, obj["pkg"]))
+        for h in obj.get("hdrs") or []:
+            if isinstance(h, str) and (h.startswith("//") or h.startswith(":")):
+                queue.append(canonical_label(h, obj["pkg"]))
 
     # Always include root dmod headers & common MTK include paths
     for common in [
         os.path.join(dmod, "include"),
         os.path.join(dmod, "include/uapi"),
+        os.path.join(dmod, "include/linux/soc/mediatek"),
+        os.path.join(dmod, "include/soc/mediatek"),
         os.path.join(dmod, "drivers/misc/mediatek/include"),
         os.path.join(dmod, "drivers/misc/mediatek/include/mt-plat"),
         os.path.join(dmod, "drivers/misc/mediatek/scp/include"),
