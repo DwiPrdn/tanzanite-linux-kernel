@@ -173,3 +173,6 @@ CONFIG_SND_SOC_SIPA_81XX=m
 # Built-in reboot-mode so WDT_NONRST_REG2 (bootloader/recovery) is always registered
 CONFIG_REBOOT_MODE=y
 CONFIG_SYSCON_REBOOT_MODE=y
+
+# MT6789 AUXADC for ccci_auxadc (reports Phone board ID instead of EVB fallback)
+CONFIG_MEDIATEK_MT6577_AUXADC=y

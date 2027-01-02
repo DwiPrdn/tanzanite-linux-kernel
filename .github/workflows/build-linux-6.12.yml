@@ -2416,7 +2416,53 @@ jobs:
           assert old_ccore_init in ccore, "ccci_core.c ccci_init anchor not found!"
           ccore = ccore.replace(old_ccore_init, new_ccore_init, 1)
           open(ccore_path, "w", encoding="utf-8").write(ccore)
-          print("[patch] Configured eccci (ccci_md_all/ccci_ccif/ccci_dpmaif/ccci_fsm_scp) cleanly with hookable SMEM callback")
+
+          # 29b. MT6789 (Gen95v1, md_gen=6295) LK + ATF SMC Modem bringup fixes:
+          #   - Stock Redmi 5.10 LK writes 1-byte md_type at offset +14 in struct _modem_info
+          #     (6.12 changed it to unsigned int at offset +16, reading md_type=0 instead of 6/ulwctg_n).
+          ccci_fo_path = "src/kernel_device_modules-6.12/drivers/misc/mediatek/ccci_util/ccci_util_lib_fo.c"
+          cfo = open(ccci_fo_path, "r", encoding="utf-8").read()
+          old_md_inf = """struct _modem_info {
+          \tunsigned long long base_addr;
+          \tunsigned int size;
+          \tchar md_id;
+          \tchar errno;
+          \tunsigned int md_type;
+          \tchar ver;
+          \tunsigned int reserved[2];
+          };"""
+          new_md_inf = """struct _modem_info {
+          \tunsigned long long base_addr;
+          \tunsigned int size;
+          \tchar md_id;
+          \tchar errno;
+          \tchar md_type;
+          \tchar ver;
+          \tunsigned int reserved[2];
+          };"""
+          assert old_md_inf in cfo, "ccci_util_lib_fo.c struct _modem_info anchor not found!"
+          cfo = cfo.replace(old_md_inf, new_md_inf, 1)
+          open(ccci_fo_path, "w", encoding="utf-8").write(cfo)
+
+          #   - MT6789 Gen95v1 (md_gen == 6295) uses ATF SMC (MTK_SIP_KERNEL_CCCI_CONTROL) for
+          #     bootup status, BROM check, and MD_KERNEL_BOOT_UP, and must not ioremap unmapped
+          #     MD debug registers during exception dumps (prevents SError).
+          mdplat_path = "src/kernel_device_modules-6.12/drivers/misc/mediatek/eccci/fsm/md_sys1_platform.c"
+          mdplat = open(mdplat_path, "r", encoding="utf-8").read()
+          for old_s, new_s in [
+              ("\tif (md_cd_plat_val_ptr.md_gen > 6295) {\n\t\tarm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, MD_POWER_CONFIG,\n\t\t\tMD_BOOT_STATUS,",
+               "\tif (md_cd_plat_val_ptr.md_gen >= 6295) {\n\t\tarm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, MD_POWER_CONFIG,\n\t\t\tMD_BOOT_STATUS,"),
+              ("\tif (md_cd_plat_val_ptr.md_gen > 6295) {\n\t\twhile (timeout > 0) {\n\t\t\tarm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, MD_POWER_CONFIG, MD_CHECK_DONE,",
+               "\tif (md_cd_plat_val_ptr.md_gen >= 6295) {\n\t\twhile (timeout > 0) {\n\t\t\tarm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, MD_POWER_CONFIG, MD_CHECK_DONE,"),
+              ("\tif(md_cd_plat_val_ptr.md_gen > 6295) {\n\t\t/* make boot vector take effect */",
+               "\tif (md_cd_plat_val_ptr.md_gen >= 6295) {\n\t\t/* make boot vector take effect */"),
+              ("static void md_cd_dump_debug_register(struct ccci_modem *md, bool isr_skip_dump)\n{",
+               "static void md_cd_dump_debug_register(struct ccci_modem *md, bool isr_skip_dump)\n{\n\tif (md_cd_plat_val_ptr.md_gen == 6295)\n\t\treturn;"),
+          ]:
+              assert old_s in mdplat, f"md_sys1_platform.c anchor not found: {old_s[:60]}"
+              mdplat = mdplat.replace(old_s, new_s, 1)
+          open(mdplat_path, "w", encoding="utf-8").write(mdplat)
+          print("[patch] Configured eccci (ccci_md_all/ccci_ccif/ccci_dpmaif/ccci_fsm_scp) cleanly with hookable SMEM callback + MT6789 Gen95v1 LK/SMC fixes")
           PY
 
       - name: Configure Linux 6.12.30 (GKI + MGK + Tanzanite Linux/Halium fragment)
