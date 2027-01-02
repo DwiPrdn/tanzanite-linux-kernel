@@ -1020,8 +1020,276 @@ jobs:
           \t\t\tDDPINFO("%s frame:%u correct invalid hrt to:%u, mode:%llu->%llu\\n","""
           assert old_hrt_log in crtc_src, "mtk_drm_crtc.c hrt log anchor not found!"
           crtc_src = crtc_src.replace(old_hrt_log, new_hrt_log, 1)
+
+          # 6d. Universal AMOLED rounded-corner safe-area crop (default: 48px top + 48px bottom -> 1080x2304).
+          #     Keeps DSI/DSC/OVL physical hardware pipeline at exact 1080x2400 with pure #000000 AMOLED
+          #     OVL background bars, exposes rectangular 1080x2304 to every DE/TTY/DM, shifts CRTC0
+          #     planes by +crop_top, and matches FT3519T touchscreen Y range 1:1.
+          #     Configurable via kernel cmdline: mediatek_drm_v1.crop_top=N mediatek_drm_v1.crop_bottom=N
+          #     ft3519t.crop_top=N ft3519t.crop_bottom=N (set all to 0 for full 1080x2400).
+          crtc_h_path = "src/kernel_device_modules-6.12/drivers/gpu/drm/mediatek/mediatek_v2/v1/mtk_drm_crtc.h"
+          crtc_h = open(crtc_h_path, "r", encoding="utf-8").read()
+          crtc_h_end = "#endif /* MTK_DRM_CRTC_H */"
+          assert crtc_h_end in crtc_h, "mtk_drm_crtc.h end anchor not found!"
+          crtc_h = crtc_h.replace(crtc_h_end, """extern unsigned int mtk_drm_crop_top;
+          extern unsigned int mtk_drm_crop_bottom;
+          static inline unsigned int mtk_drm_crop_total(void)
+          {
+          \tunsigned int total = mtk_drm_crop_top + mtk_drm_crop_bottom;
+          \treturn (total <= 400) ? total : 0;
+          }
+          """ + crtc_h_end, 1)
+          open(crtc_h_path, "w", encoding="utf-8").write(crtc_h)
+
+          crtc_inc = '#include "mtk_drm_crtc.h"'
+          assert crtc_inc in crtc_src, "mtk_drm_crtc.c include anchor not found!"
+          crtc_src = crtc_src.replace(crtc_inc, crtc_inc + """
+          #include <linux/moduleparam.h>
+
+          unsigned int mtk_drm_crop_top = 48;
+          module_param_named(crop_top, mtk_drm_crop_top, uint, 0444);
+          MODULE_PARM_DESC(crop_top, "Top AMOLED safe-area crop in portrait pixels (default: 48)");
+
+          unsigned int mtk_drm_crop_bottom = 48;
+          module_param_named(crop_bottom, mtk_drm_crop_bottom, uint, 0444);
+          MODULE_PARM_DESC(crop_bottom, "Bottom AMOLED safe-area crop in portrait pixels (default: 48)");""", 1)
+
+          old_fixup = """static bool mtk_drm_crtc_mode_fixup(struct drm_crtc *crtc,
+          \t\t\t\t    const struct drm_display_mode *mode,
+          \t\t\t\t    struct drm_display_mode *adjusted_mode)
+          {
+          \t/* Nothing to do here, but this callback is mandatory. */
+          \treturn true;
+          }"""
+          new_fixup = """static bool mtk_drm_crtc_mode_fixup(struct drm_crtc *crtc,
+          \t\t\t\t    const struct drm_display_mode *mode,
+          \t\t\t\t    struct drm_display_mode *adjusted_mode)
+          {
+          \tstruct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
+          \tunsigned int crop_total = mtk_drm_crop_total();
+
+          \tif (drm_crtc_index(crtc) == 0 && crop_total > 0 &&
+          \t    mtk_crtc->avail_modes && mtk_crtc->avail_modes_num > 0 &&
+          \t    adjusted_mode->vdisplay + crop_total == mtk_crtc->avail_modes[0].vdisplay) {
+          \t\tadjusted_mode->vdisplay += crop_total;
+          \t\tdrm_mode_set_name(adjusted_mode);
+          \t}
+          \treturn true;
+          }"""
+          assert old_fixup in crtc_src, "mtk_drm_crtc.c mode_fixup anchor not found!"
+          crtc_src = crtc_src.replace(old_fixup, new_fixup, 1)
+
+          old_nofb = """\tstate->pending_width = crtc->mode.hdisplay;
+          \tstate->pending_height = crtc->mode.vdisplay;"""
+          new_nofb = """\tstate->pending_width = (crtc->state && crtc->state->adjusted_mode.hdisplay) ?
+          \t\tcrtc->state->adjusted_mode.hdisplay : crtc->mode.hdisplay;
+          \tstate->pending_height = (crtc->state && crtc->state->adjusted_mode.vdisplay) ?
+          \t\tcrtc->state->adjusted_mode.vdisplay : crtc->mode.vdisplay;"""
+          assert old_nofb in crtc_src, "mtk_drm_crtc.c mode_set_nofb anchor not found!"
+          crtc_src = crtc_src.replace(old_nofb, new_nofb, 1)
+
+          old_rdma_gs = """\t\t/* Update RDMA golden_setting */
+          \t\tcfg.w = crtc->state->mode.hdisplay;
+          \t\tcfg.h = crtc->state->mode.vdisplay;"""
+          new_rdma_gs = """\t\t/* Update RDMA golden_setting */
+          \t\tcfg.w = crtc->state->adjusted_mode.hdisplay;
+          \t\tcfg.h = crtc->state->adjusted_mode.vdisplay;"""
+          assert old_rdma_gs in crtc_src, "mtk_drm_crtc.c RDMA golden_setting anchor not found!"
+          crtc_src = crtc_src.replace(old_rdma_gs, new_rdma_gs, 1)
+
+          old_fix_chk = """\t\tif (crtc->mode.hdisplay != timing->hdisplay ||
+          \t\t\t\tcrtc->mode.vdisplay != timing->vdisplay) {"""
+          new_fix_chk = """\t\tif (crtc->mode.hdisplay != timing->hdisplay ||
+          \t\t\t\t(crtc->mode.vdisplay != timing->vdisplay &&
+          \t\t\t\t crtc->mode.vdisplay + mtk_drm_crop_total() != timing->vdisplay)) {"""
+          assert old_fix_chk in crtc_src, "mtk_drm_crtc.c fix_conn_mode check anchor not found!"
+          crtc_src = crtc_src.replace(old_fix_chk, new_fix_chk, 1)
+
+          old_ddp_cfg = """\tcfg.w = crtc->mode.hdisplay;
+          \tcfg.h = crtc->mode.vdisplay;
+          \tcfg.bpc = mtk_crtc->bpc;"""
+          new_ddp_cfg = """\tcfg.w = (crtc->state && crtc->state->adjusted_mode.hdisplay) ?
+          \t\tcrtc->state->adjusted_mode.hdisplay : crtc->mode.hdisplay;
+          \tcfg.h = (crtc->state && crtc->state->adjusted_mode.vdisplay) ?
+          \t\tcrtc->state->adjusted_mode.vdisplay : crtc->mode.vdisplay;
+          \tcfg.bpc = mtk_crtc->bpc;"""
+          assert old_ddp_cfg in crtc_src, "mtk_drm_crtc.c ddp cfg anchor not found!"
+          crtc_src = crtc_src.replace(old_ddp_cfg, new_ddp_cfg, 1)
           open(crtc_path, "w", encoding="utf-8").write(crtc_src)
-          print("[patch] Demoted per-frame HRT message to DDPINFO in mtk_drm_crtc.c")
+
+          dsi_path = "src/kernel_device_modules-6.12/drivers/gpu/drm/mediatek/mediatek_v2/v1/mtk_dsi.c"
+          dsi_src = open(dsi_path, "r", encoding="utf-8").read()
+
+          old_get_modes_dsi = """static int mtk_dsi_connector_get_modes(struct drm_connector *connector)
+          {
+          \tstruct mtk_dsi *dsi = connector_to_dsi(connector);
+
+          \treturn drm_panel_get_modes(dsi->panel, connector);
+          }"""
+          new_get_modes_dsi = """static int mtk_dsi_connector_get_modes(struct drm_connector *connector)
+          {
+          \tstruct mtk_dsi *dsi = connector_to_dsi(connector);
+          \tint ret = drm_panel_get_modes(dsi->panel, connector);
+          \tunsigned int crop_total = mtk_drm_crop_total();
+
+          \tif (ret > 0 && crop_total > 0) {
+          \t\tstruct drm_display_mode *m;
+
+          \t\tlist_for_each_entry(m, &connector->probed_modes, head) {
+          \t\t\tif (m->vdisplay > crop_total + 400) {
+          \t\t\t\tm->vdisplay -= crop_total;
+          \t\t\t\tdrm_mode_set_name(m);
+          \t\t\t}
+          \t\t}
+          \t}
+          \treturn ret;
+          }"""
+          assert old_get_modes_dsi in dsi_src, "mtk_dsi.c connector_get_modes anchor not found!"
+          dsi_src = dsi_src.replace(old_get_modes_dsi, new_get_modes_dsi, 1)
+
+          old_dsi_timing = """\tcase DSI_GET_TIMING:
+          \t\tmode = (struct drm_display_mode **)params;
+          \t\tpanel_ext = mtk_dsi_get_panel_ext(comp);
+
+          \t\t*mode = list_first_entry(&dsi->conn.modes,
+          \t\t\t\tstruct drm_display_mode, head);
+          \t\tbreak;"""
+          new_dsi_timing = """\tcase DSI_GET_TIMING:
+          \t{
+          \t\tstatic struct drm_display_mode tanzanite_phy_timing;
+          \t\tstruct drm_display_mode *first_m;
+          \t\tunsigned int crop_total = mtk_drm_crop_total();
+
+          \t\tmode = (struct drm_display_mode **)params;
+          \t\tpanel_ext = mtk_dsi_get_panel_ext(comp);
+
+          \t\tfirst_m = list_first_entry(&dsi->conn.modes,
+          \t\t\t\tstruct drm_display_mode, head);
+          \t\tif (crop_total > 0 && first_m) {
+          \t\t\tdrm_mode_copy(&tanzanite_phy_timing, first_m);
+          \t\t\ttanzanite_phy_timing.vdisplay += crop_total;
+          \t\t\tdrm_mode_set_name(&tanzanite_phy_timing);
+          \t\t\t*mode = &tanzanite_phy_timing;
+          \t\t} else {
+          \t\t\t*mode = first_m;
+          \t\t}
+          \t}
+          \t\tbreak;"""
+          assert old_dsi_timing in dsi_src, "mtk_dsi.c DSI_GET_TIMING anchor not found!"
+          dsi_src = dsi_src.replace(old_dsi_timing, new_dsi_timing, 1)
+
+          old_max_vref = """\t\t\tif (drm_mode_vrefresh(max_mode) > vrefresh) {
+          \t\t\t\tvrefresh = drm_mode_vrefresh(max_mode);
+          \t\t\t\t*mode = max_mode;
+          \t\t\t\t/* store max_vrefresh_mode */
+          \t\t\t\tmemcpy(&dsi->max_vrefresh_mode, max_mode, sizeof(struct drm_display_mode));
+          \t\t\t}"""
+          new_max_vref = """\t\t\tif (drm_mode_vrefresh(max_mode) > vrefresh) {
+          \t\t\t\tvrefresh = drm_mode_vrefresh(max_mode);
+          \t\t\t\t/* store physical uncropped max_vrefresh_mode */
+          \t\t\t\tmemcpy(&dsi->max_vrefresh_mode, max_mode, sizeof(struct drm_display_mode));
+          \t\t\t\tif (mtk_drm_crop_total() > 0) {
+          \t\t\t\t\tdsi->max_vrefresh_mode.vdisplay += mtk_drm_crop_total();
+          \t\t\t\t\tdrm_mode_set_name(&dsi->max_vrefresh_mode);
+          \t\t\t\t}
+          \t\t\t\t*mode = &dsi->max_vrefresh_mode;
+          \t\t\t}"""
+          assert old_max_vref in dsi_src, "mtk_dsi.c max_vrefresh_mode anchor not found!"
+          dsi_src = dsi_src.replace(old_max_vref, new_max_vref, 1)
+
+          old_avail = """\t\tlist_for_each_entry(m, &dsi->conn.modes, head) {
+          \t\t\tdrm_mode_copy(&avail_modes[i], m);
+          \t\t\tif (panel_ext && panel_ext->funcs && panel_ext->funcs->ext_param_get)"""
+          new_avail = """\t\tlist_for_each_entry(m, &dsi->conn.modes, head) {
+          \t\t\tdrm_mode_copy(&avail_modes[i], m);
+          \t\t\tif (mtk_drm_crop_total() > 0) {
+          \t\t\t\tavail_modes[i].vdisplay += mtk_drm_crop_total();
+          \t\t\t\tdrm_mode_set_name(&avail_modes[i]);
+          \t\t\t}
+          \t\t\tif (panel_ext && panel_ext->funcs && panel_ext->funcs->ext_param_get)"""
+          assert old_avail in dsi_src, "mtk_dsi.c DSI_SET_CRTC_AVAIL_MODES anchor not found!"
+          dsi_src = dsi_src.replace(old_avail, new_avail, 1)
+
+          old_hpq = "\t\t\t\tconnector_caps->height_after_pq[i] = m->vdisplay;"
+          new_hpq = "\t\t\t\tconnector_caps->height_after_pq[i] = m->vdisplay + mtk_drm_crop_total();"
+          assert old_hpq in dsi_src, "mtk_dsi.c height_after_pq anchor not found!"
+          dsi_src = dsi_src.replace(old_hpq, new_hpq, 1)
+          open(dsi_path, "w", encoding="utf-8").write(dsi_src)
+
+          plane_path = "src/kernel_device_modules-6.12/drivers/gpu/drm/mediatek/mediatek_v2/v1/mtk_drm_plane.c"
+          plane_src = open(plane_path, "r", encoding="utf-8").read()
+          old_plane_dst = """\t\tmtk_plane_state->pending.src_x = (plane->state->src.x1 >> 16);
+          \t\tmtk_plane_state->pending.src_y = (plane->state->src.y1 >> 16);
+          \t\tmtk_plane_state->pending.dst_x = dst_x;
+          \t\tmtk_plane_state->pending.dst_y = dst_y;"""
+          new_plane_dst = """\t\tif (crtc_index == 0 && mtk_drm_crop_top > 0 && mtk_drm_crop_total() > 0 &&
+          \t\t    dst_y + dst_h + (int)mtk_drm_crop_top <= crtc->state->adjusted_mode.vdisplay)
+          \t\t\tdst_y += (int)mtk_drm_crop_top;
+          \t\tmtk_plane_state->pending.src_x = (plane->state->src.x1 >> 16);
+          \t\tmtk_plane_state->pending.src_y = (plane->state->src.y1 >> 16);
+          \t\tmtk_plane_state->pending.dst_x = dst_x;
+          \t\tmtk_plane_state->pending.dst_y = dst_y;"""
+          assert old_plane_dst in plane_src, "mtk_drm_plane.c dst_y anchor not found!"
+          plane_src = plane_src.replace(old_plane_dst, new_plane_dst, 1)
+          open(plane_path, "w", encoding="utf-8").write(plane_src)
+
+          fts_path = "src/kernel_device_modules-6.12/drivers/input/touchscreen/FT3519T/focaltech_core.c"
+          fts_src = open(fts_path, "r", encoding="utf-8").read()
+          fts_inc = '#include "focaltech_core.h"'
+          assert fts_inc in fts_src, "focaltech_core.c include anchor not found!"
+          fts_src = fts_src.replace(fts_inc, fts_inc + """
+          #include <linux/moduleparam.h>
+          #include <linux/math64.h>
+
+          static unsigned int fts_crop_top = 48;
+          module_param_named(crop_top, fts_crop_top, uint, 0444);
+          MODULE_PARM_DESC(crop_top, "Top AMOLED safe-area touch crop in portrait pixels (default: 48)");
+
+          static unsigned int fts_crop_bottom = 48;
+          module_param_named(crop_bottom, fts_crop_bottom, uint, 0444);
+          MODULE_PARM_DESC(crop_bottom, "Bottom AMOLED safe-area touch crop in portrait pixels (default: 48)");
+
+          static u32 fts_crop_top_ts;
+          static u32 fts_crop_y_max;
+
+          static inline int fts_adjust_crop_y(int raw_y)
+          {
+              if (fts_crop_y_max > 0) {
+                  int y = raw_y - (int)fts_crop_top_ts;
+                  if (y < 0)
+                      return 0;
+                  if (y > (int)fts_crop_y_max)
+                      return (int)fts_crop_y_max;
+                  return y;
+              }
+              return raw_y;
+          }""", 1)
+
+          old_fts_abs = """    input_set_abs_params(input_dev, ABS_MT_POSITION_X, pdata->x_min, touch_x_max, 0, 0);
+              input_set_abs_params(input_dev, ABS_MT_POSITION_Y, pdata->y_min, touch_y_max, 0, 0);"""
+          new_fts_abs = """    if (fts_crop_top + fts_crop_bottom > 0 && fts_crop_top + fts_crop_bottom <= 400 && touch_y_max >= 2400) {
+                  u32 top_ts = (u32)div_u64((u64)fts_crop_top * (u64)touch_y_max, 2400);
+                  u32 bot_ts = (u32)div_u64((u64)fts_crop_bottom * (u64)touch_y_max, 2400);
+                  if (top_ts + bot_ts < touch_y_max) {
+                      fts_crop_top_ts = top_ts;
+                      touch_y_max -= (top_ts + bot_ts);
+                      fts_crop_y_max = touch_y_max;
+                      FTS_INFO("AMOLED safe-area touch crop: top=%u bot=%u -> y_off=%u y_max=%u",
+                               fts_crop_top, fts_crop_bottom, fts_crop_top_ts, fts_crop_y_max);
+                  }
+              }
+              input_set_abs_params(input_dev, ABS_MT_POSITION_X, pdata->x_min, touch_x_max, 0, 0);
+              input_set_abs_params(input_dev, ABS_MT_POSITION_Y, pdata->y_min, touch_y_max, 0, 0);"""
+          assert old_fts_abs in fts_src, "focaltech_core.c ABS_MT_POSITION_Y init anchor not found!"
+          fts_src = fts_src.replace(old_fts_abs, new_fts_abs, 1)
+
+          old_fts_rep = "            input_report_abs(input_dev, ABS_MT_POSITION_Y, events[i].y);"
+          new_fts_rep = "            input_report_abs(input_dev, ABS_MT_POSITION_Y, fts_adjust_crop_y(events[i].y));"
+          assert fts_src.count(old_fts_rep) == 2, f"Expected 2 FT3519T Y report lines, got {fts_src.count(old_fts_rep)}"
+          fts_src = fts_src.replace(old_fts_rep, new_fts_rep)
+          open(fts_path, "w", encoding="utf-8").write(fts_src)
+
+          print("[patch] Added universal AMOLED safe-area crop (48+48 -> 1080x2304) in mediatek_drm_v1 + FT3519T")
 
           # 7. Patch panel-o7-38-0c-0a-dsc-vdo.c for native 120Hz default, auto-restored backlight,
           #    vrefresh-based pmode matching (fixes 120Hz black screen!), and disabled 2s ESD blanking!
@@ -2685,6 +2953,14 @@ jobs:
             "$KOUT/mod_stage/lib/modules/$KVER/extra/elliptic_ultrasound.ko" \
             "$KOUT/mod_stage/lib/modules/$KVER/extra/snd-soc-mtk-scp-ultra.ko" \
             "$KOUT/mod_stage/lib/modules/$KVER/extra/mtk-scp-ultra.ko"
+          # Build out-of-tree linux-apfs-rw (Apple APFS read/write kernel driver: apfs.ko)
+          rm -rf src/linux-apfs-rw
+          git clone --depth=1 https://github.com/linux-apfs/linux-apfs-rw.git src/linux-apfs-rw
+          (cd src/linux-apfs-rw && ./genver.sh)
+          make -C "$KSRC" O="$KOUT" M="$(realpath src/linux-apfs-rw)" ARCH=arm64 LLVM=1 -j$(nproc) modules
+          cp -f src/linux-apfs-rw/apfs.ko "$KOUT/mod_stage/lib/modules/$KVER/extra/"
+          echo "[ok] Built linux-apfs-rw (apfs.ko): $(ls -lh "$KOUT/mod_stage/lib/modules/$KVER/extra/apfs.ko")"
+
           llvm-strip --strip-debug "$KOUT/mod_stage/lib/modules/$KVER/extra/"*.ko 2>/dev/null || true
           depmod -b "$KOUT/mod_stage" "$KVER" || true
 
