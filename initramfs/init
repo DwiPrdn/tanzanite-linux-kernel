@@ -51,16 +51,31 @@ for r in /sys/class/usb_role/*/role; do
     [ -e "$r" ] && echo "device" > "$r" 2>/dev/null || true
 done
 
-# Helper: locate UFS partition labeled 'linux' via sysfs uevent (PARTNAME=linux)
-find_ufs_linux() {
+# Helper: locate UFS partition by GPT PARTNAME via sysfs uevent (e.g. linux, userdata)
+find_ufs_part() {
+    target="$1"
     for ue in /sys/class/block/sd*/uevent; do
         [ -r "$ue" ] || continue
-        if grep -q '^PARTNAME=linux$' "$ue" 2>/dev/null; then
+        if grep -q "^PARTNAME=${target}$" "$ue" 2>/dev/null; then
             devname=$(sed -n 's/^DEVNAME=//p' "$ue" | head -n 1)
             if [ -n "$devname" ] && [ -b "/dev/${devname}" ]; then
                 echo "/dev/${devname}"
                 return 0
             fi
+        fi
+    done
+    return 1
+}
+
+do_switch_root() {
+    label="$1"
+    for init_bin in /sbin/init /usr/lib/systemd/systemd /lib/systemd/systemd /usr/sbin/init /bin/sh; do
+        if [ -x "/newroot${init_bin}" ] || [ -L "/newroot${init_bin}" ]; then
+            log "Switching root to ${label} (${init_bin})!"
+            mount --move /dev /newroot/dev 2>/dev/null || true
+            mount --move /proc /newroot/proc 2>/dev/null || true
+            mount --move /sys /newroot/sys 2>/dev/null || true
+            exec switch_root /newroot "$init_bin"
         fi
     done
     return 1
@@ -72,20 +87,79 @@ try_switch_root() {
     [ -b "$dev" ] || return 1
     log "Trying ${label} root candidate: ${dev}"
     if mount -t ext4 -o rw,noatime "$dev" /newroot 2>/dev/null; then
-        for init_bin in /sbin/init /lib/systemd/systemd /usr/sbin/init /bin/sh; do
-            if [ -x "/newroot${init_bin}" ]; then
-                log "Switching root to ${dev} (${label}, ${init_bin})!"
-                mount --move /dev /newroot/dev 2>/dev/null || true
-                mount --move /proc /newroot/proc 2>/dev/null || true
-                mount --move /sys /newroot/sys 2>/dev/null || true
-                exec switch_root /newroot "$init_bin"
-            fi
-        done
+        do_switch_root "${dev} (${label})"
         log "Mounted ${dev} (${label}) but no /sbin/init found -> unmounting."
         umount /newroot 2>/dev/null || true
     else
         log "Could not mount ${dev} (${label}) as ext4."
     fi
+    return 1
+}
+
+try_switch_root_userdata() {
+    ud_dev="$1"
+    label="$2"
+    [ -b "$ud_dev" ] || return 1
+    log "Trying ${label} userdata candidate: ${ud_dev} (/data/tanzanite-linux)"
+    mkdir -p /mnt_userdata
+    ud_mounted=0
+    for fstype in ext4 f2fs; do
+        if mount -t "$fstype" -o rw,noatime "$ud_dev" /mnt_userdata 2>/dev/null; then
+            ud_mounted=1
+            log "Mounted ${ud_dev} as ${fstype} at /mnt_userdata"
+            break
+        fi
+    done
+    [ "$ud_mounted" -eq 1 ] || {
+        log "Could not mount ${ud_dev} (${label}) as ext4/f2fs."
+        return 1
+    }
+
+    # Mode A: Loopback ext4 rootfs image (/data/tanzanite-linux/rootfs.img or /data/tanzanite-linux.img)
+    for img in /mnt_userdata/tanzanite-linux/rootfs.img /mnt_userdata/tanzanite-linux.img; do
+        if [ -f "$img" ]; then
+            log "Found userdata rootfs image: ${img}"
+            [ -b /dev/loop0 ] || mknod -m 0660 /dev/loop0 b 7 0 2>/dev/null || true
+            if mount -t ext4 -o loop,rw,noatime "$img" /newroot 2>/dev/null; then
+                umount -l /mnt_userdata 2>/dev/null || true
+                do_switch_root "${img} (${label})"
+                log "Mounted ${img} but no /sbin/init found -> unmounting."
+                umount /newroot 2>/dev/null || true
+                return 1
+            fi
+        fi
+    done
+
+    # Mode B: Extracted directory rootfs (/data/tanzanite-linux)
+    rootdir="/mnt_userdata/tanzanite-linux"
+    if [ -d "$rootdir" ]; then
+        has_init=0
+        for init_bin in /usr/lib/systemd/systemd /lib/systemd/systemd /sbin/init /usr/sbin/init; do
+            if [ -x "${rootdir}${init_bin}" ] || [ -L "${rootdir}${init_bin}" ]; then
+                has_init=1
+                break
+            fi
+        done
+        if [ "$has_init" -eq 1 ]; then
+            log "Found userdata directory rootfs: ${rootdir}"
+            mount --make-private /mnt_userdata 2>/dev/null || true
+            if mount --bind "$rootdir" /newroot 2>/dev/null; then
+                umount -l /mnt_userdata 2>/dev/null || true
+                do_switch_root "${ud_dev}:/tanzanite-linux (${label})"
+                log "Bind-mounted ${rootdir} but switch_root failed -> unmounting."
+                umount /newroot 2>/dev/null || true
+                return 1
+            else
+                log "Bind-mount ${rootdir} -> /newroot failed."
+            fi
+        else
+            log "Found ${rootdir} but no executable /sbin/init (encrypted FBE or empty?)."
+        fi
+    else
+        log "No /tanzanite-linux directory/image found on ${ud_dev}."
+    fi
+
+    umount /mnt_userdata 2>/dev/null || true
     return 1
 }
 
@@ -96,19 +170,21 @@ if [ -x /bin/check_volup ] && /bin/check_volup; then
     log "VOL+ detected early -> will boot MicroSD (/dev/mmcblk0p2) first!"
 fi
 
-# Wait briefly for UFS 'linux' partition and/or MicroSD
-log "Waiting for UFS (PARTNAME=linux) or MicroSD (/dev/mmcblk0p2)..."
+# Wait briefly for UFS (PARTNAME=linux / PARTNAME=userdata) and/or MicroSD
+log "Waiting for UFS (linux/userdata) or MicroSD (/dev/mmcblk0p2)..."
 UFS_DEV=""
+UD_DEV=""
 for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
     if [ "$BOOT_SD_FIRST" -eq 0 ] && [ -x /bin/check_volup ] && /bin/check_volup; then
         BOOT_SD_FIRST=1
         log "VOL+ detected during wait -> switching boot priority to MicroSD!"
     fi
-    UFS_DEV="$(find_ufs_linux || true)"
+    UFS_DEV="$(find_ufs_part linux || true)"
+    UD_DEV="$(find_ufs_part userdata || true)"
     if [ "$BOOT_SD_FIRST" -eq 1 ] && { [ -b /dev/mmcblk0p2 ] || [ -b /dev/mmcblk1p2 ]; }; then
         break
     fi
-    if [ "$BOOT_SD_FIRST" -eq 0 ] && [ -n "$UFS_DEV" ]; then
+    if [ "$BOOT_SD_FIRST" -eq 0 ] && { [ -n "$UFS_DEV" ] || [ -n "$UD_DEV" ]; }; then
         break
     fi
     sleep 0.5
@@ -141,13 +217,21 @@ if [ "$BOOT_SD_FIRST" -eq 1 ]; then
         try_switch_root "$SD_DEV" "MicroSD (Vol+)"
     fi
     log "Vol+ MicroSD boot failed or no SD rootfs -> falling back to UFS..."
-    [ -n "$UFS_DEV" ] || UFS_DEV="$(find_ufs_linux || true)"
+    [ -n "$UFS_DEV" ] || UFS_DEV="$(find_ufs_part linux || true)"
     if [ -n "$UFS_DEV" ]; then
         try_switch_root "$UFS_DEV" "UFS (fallback)"
+    fi
+    [ -n "$UD_DEV" ] || UD_DEV="$(find_ufs_part userdata || true)"
+    if [ -n "$UD_DEV" ]; then
+        try_switch_root_userdata "$UD_DEV" "userdata (fallback)"
     fi
 else
     if [ -n "$UFS_DEV" ]; then
         try_switch_root "$UFS_DEV" "UFS"
+    fi
+    [ -n "$UD_DEV" ] || UD_DEV="$(find_ufs_part userdata || true)"
+    if [ -n "$UD_DEV" ]; then
+        try_switch_root_userdata "$UD_DEV" "userdata"
     fi
     SD_DEV="$(find_sd_linux || true)"
     if [ -n "$SD_DEV" ]; then
@@ -155,7 +239,7 @@ else
     fi
 fi
 
-log "No bootable UFS or MicroSD ext4 rootfs detected -> entering USB RNDIS rescue shell!"
+log "No bootable UFS, userdata (/data/tanzanite-linux), or MicroSD rootfs detected -> entering USB RNDIS rescue shell!"
 
 # Setup USB RNDIS network gadget (10.15.19.82) for instant PC debug / telnet
 setup_usb_rndis() {
